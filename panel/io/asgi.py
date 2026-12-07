@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bokeh.server.asgi import BokehASGI, _ASGIWebSocketTransport
 from bokeh.server.core import SessionError
 from bokeh.util.token import (
-    generate_jwt_token, generate_session_id, get_token_payload,
+    generate_jwt_token, generate_session_id, get_session_id, get_token_payload,
 )
 from tornado.web import HTTPError
 
@@ -41,13 +41,18 @@ from .auth import (
 )
 from .document import _cleanup_doc, extra_socket_handlers
 from .logging import LOG_SESSION_CREATED
+from .proxy import forwarded_prefix, forwarded_proto
 from .reload import record_modules
 from .resources import COMPONENT_PATH, DIST_DIR, Resources
 from .server import (
-    INDEX_HTML, _sanitize_route_context, authorize_request, autoload_js_script,
-    compile_route_template, index_redirect, render_auth_error,
-    render_index_page, resolve_component_resource, resolve_session,
-    server_html_page_for_session, token_payload_for_request,
+    INDEX_HTML, _app_route_path, _sanitize_route_context,
+    authorize_app_request, authorize_request, autoload_cors_headers,
+    autoload_js_script, bind_request_user, client_token,
+    compile_route_template, credential_allowlist, credentials_allowed,
+    index_redirect, public_session_info, register_issued_token,
+    render_auth_error, render_index_page, resolve_component_resource,
+    resolve_session, sanitize_token_argument, server_html_page_for_session,
+    session_user_allowed, strip_request_credentials, token_payload_for_request,
     validate_static_dirs,
 )
 from .session import generate_session
@@ -68,6 +73,7 @@ if t.TYPE_CHECKING:
     from bokeh.server.auth_provider import AuthProvider
     from bokeh.server.contexts import ApplicationContext
     from bokeh.server.request import ServerRequest
+    from bokeh.server.session import ServerSession
 
     from .application import TViewableFuncOrPath
     from .location import Location
@@ -86,6 +92,8 @@ if t.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_WS_SCHEMES = {'http': 'ws', 'https': 'wss'}
+
 __all__ = ("PanelASGI", "build_asgi_app", "dispatch_asgi")
 
 # Application sub-routes, in the order Tornado registers them so that
@@ -100,15 +108,33 @@ _APP_SUFFIXES: tuple[str, ...] = (
 )
 
 
+async def _write_unlocked(socket: _ASGIWebSocketTransport, msg: Message) -> None:
+    try:
+        await socket.write_message(msg.header_json, locked=False)
+        await socket.write_message(msg.metadata_json, locked=False)
+        await socket.write_message(msg.content_json, locked=False)
+        for buffer in msg._buffers:
+            await socket.write_message(json.dumps(buffer.ref), locked=False)
+            await socket.write_message(buffer.to_bytes(), binary=True, locked=False)
+    except OSError:
+        # ASGI servers raise OSError when the peer has disconnected
+        socket.closed = True
+
+
 def dispatch_asgi(
     conn, events: list[DocumentPatchedEvent] | None = None, msg: Message | None = None
 ):
     """
     Dispatches a message or set of events to an ASGI websocket transport.
+
+    Like ``dispatch_tornado`` the frames are written without acquiring the
+    socket's write lock, which callers that serialize writes already hold.
+    ``Message.send`` acquires the lock itself and since the lock wraps a
+    non reentrant ``asyncio.Lock`` it would wait forever.
     """
     if msg is None:
         msg = conn.protocol.create("PATCH-DOC", events)
-    return [conn._socket.send_message(msg)]
+    return [_write_unlocked(conn._socket, msg)]
 
 extra_socket_handlers[_ASGIWebSocketTransport] = dispatch_asgi
 
@@ -156,6 +182,10 @@ class PanelASGI(BokehASGI):
     server_config: dict[str, Any] | None
         Per-server configuration, e.g. the ``basic_auth`` credentials,
         looked up by the authentication handlers.
+    use_xheaders: bool
+        Whether to trust the ``X-Forwarded-Prefix`` and ``X-Forwarded-Host``
+        headers of a reverse proxy to determine the external URL of the
+        server. Only enable this behind a proxy which sets them.
     """
 
     def __init__(
@@ -175,10 +205,14 @@ class PanelASGI(BokehASGI):
         auth_provider: AuthProvider | None = None,
         auth_policy: AuthPolicy | None = None,
         server_config: dict[str, t.Any] | None = None,
+        use_xheaders: bool = False,
         **kwargs
     ) -> None:
         if auth_policy is None and auth_provider is not None:
-            auth_policy = PanelAuthPolicy(auth_provider, server_config, prefix=prefix)
+            auth_policy = PanelAuthPolicy(
+                auth_provider, server_config, prefix=prefix, use_xheaders=use_xheaders
+            )
+        self._use_xheaders = use_xheaders
         super().__init__(applications, prefix=prefix, auth_policy=auth_policy, **kwargs)
         if isinstance(auth_policy, PanelAuthPolicy):
             # Ensure the login redirects apply the normalized prefix
@@ -391,6 +425,17 @@ class PanelASGI(BokehASGI):
 
     def _request(self, scope: Scope) -> ServerRequest:
         request = super()._request(scope)
+        if self._use_xheaders and (proto := forwarded_proto(request.headers)):
+            # Matches Tornado, which takes the protocol from the proxy headers
+            # when serving with xheaders.
+            request.protocol = proto if scope['type'] == 'http' else _WS_SCHEMES[proto]
+        if self._use_xheaders and not request.root_path.strip('/'):
+            if root_path := forwarded_prefix(request.headers):
+                # Matches a root path set on the ASGI server, which also
+                # reports paths that include it.
+                request.root_path = root_path
+                request.path = root_path + request.path
+                request.uri = root_path + request.uri
         params: dict[str, str] = {}
         app_path: str | None = None
         if route := self._route_path(scope):
@@ -400,6 +445,8 @@ class PanelASGI(BokehASGI):
         # ServerRequest is a plain dataclass, so the route context can be
         # attached to it directly for RequestProxy and Application to pick up.
         request.route_params, request.app_path = _sanitize_route_context(params, app_path)  # type: ignore[attr-defined]
+        subprotocols = scope.get('subprotocols') or []
+        request.websocket_token = subprotocols[1] if len(subprotocols) == 2 else None  # type: ignore[attr-defined]
         request.response_headers = []  # type: ignore[attr-defined]
         return request
 
@@ -539,7 +586,13 @@ class PanelASGI(BokehASGI):
         if not await self._check_method(request, send):
             return
         head = request.method.upper() == 'HEAD'
-        body = json.dumps(state.session_info).encode()
+        if not await self._authenticate_http(request, send, head=head):
+            return
+        token = request.cookies.get(ADMIN_COOKIE)
+        if not check_admin_access(request.user, token.value if token else None).allowed:
+            await self._respond(request, send, 403, b'Forbidden', 'text/plain', head=head)
+            return
+        body = json.dumps(public_session_info()).encode()
         await self._respond(request, send, 200, body, 'application/json', head=head)
 
     async def _component_resource(
@@ -624,13 +677,46 @@ class PanelASGI(BokehASGI):
     async def _authenticate(self, request: ServerRequest) -> bool:
         if not await super()._authenticate(request):
             return False
+        if self._auth_policy is not None:
+            bind_request_user(request, request.user)
         # HTTP routes check admin access themselves, so that they can
         # redirect to the admin login page.
         if not _is_websocket(request) or not (route := self._route_path_of(request)):
             return True
         if (resolved := self._resolve_route(route)) is None:
             return True
-        return self._admin_access(resolved[0], request).allowed
+        context = resolved[0]
+        if not self._admin_access(context, request).allowed:
+            return False
+        return await self._authorize_websocket(context, request)
+
+    async def _authorize_websocket(self, context: ApplicationContext, request: ServerRequest) -> bool:
+        # Session tokens are not bound to an application, so the
+        # authorization callback must also run when the websocket connects.
+        payload = t.cast('dict[str, t.Any]', token_payload_for_request(self._core, request))
+        if not authorize_app_request(context.application, request, payload, '/ws').authorized:
+            return False
+        token = getattr(request, 'websocket_token', None)
+        if token is None:
+            return True
+        token = client_token(self._core, context, request, token)
+        session = await self._core.create_session_if_needed(
+            context, get_session_id(token), request, token
+        )
+        if not session_user_allowed(session, request):
+            return False
+        with set_curdoc(session.document):
+            result = authorize_request(_app_route_path(request.path, '/ws'), session=True)
+        return bool(result.authorized)
+
+    async def _create_session(
+        self, context: ApplicationContext, request: ServerRequest
+    ) -> ServerSession:
+        sanitize_token_argument(self._core, context, request)
+        session = await self._core.create_session(context, request)
+        if not session_user_allowed(session, request):
+            raise SessionError(403, 'Not authorized to access this session')
+        return session
 
     def _route_path_of(self, request: ServerRequest) -> str | None:
         return self._route_path({'path': request.path, 'root_path': request.root_path})
@@ -701,7 +787,7 @@ class PanelASGI(BokehASGI):
         old_request = key_func(request) in state._sessions
         try:
             session = await resolve_session(
-                request, partial(core.create_session, context, request)
+                request, partial(self._create_session, context, request)
             )
         except SessionError as error:
             await self._respond(
@@ -714,6 +800,7 @@ class PanelASGI(BokehASGI):
                 secret_key=core.secret_key, signed=core.sign_sessions
             )
             extra_payload = dict(get_token_payload(session.token))
+            extra_payload.pop('oauth_user_data', None)
             extra_payload.update(payload)
             extra_payload.pop('session_expiry', None)
             token = generate_jwt_token(
@@ -730,6 +817,8 @@ class PanelASGI(BokehASGI):
                         context, t.cast('ID', session_id), request, token
                     )
                 )
+            elif not core.sign_sessions:
+                register_issued_token(token, core.session_token_expiration)
         else:
             token = session.token
 
@@ -762,7 +851,10 @@ class PanelASGI(BokehASGI):
         if method == 'OPTIONS':
             await self._respond(
                 request, send, 204, b'', 'text/plain',
-                extra_headers=self._cors_headers(request)
+                extra_headers=[
+                    *self._cors_headers(request, preflight=True),
+                    (b'cache-control', b'no-store'),
+                ]
             )
             return
         if not await self._check_method(request, send, ('GET', 'HEAD', 'OPTIONS')):
@@ -776,6 +868,9 @@ class PanelASGI(BokehASGI):
                 'text/plain', head=head
             )
             return
+        allowlist = credential_allowlist(self._core.websocket_origins)
+        if not credentials_allowed(request, allowlist):
+            strip_request_credentials(request)
 
         element_id = self._argument(request, 'bokeh-autoload-element')
         if not element_id:
@@ -784,6 +879,15 @@ class PanelASGI(BokehASGI):
                 'text/plain', head=head
             )
             return
+        payload = t.cast('dict[str, t.Any]', token_payload_for_request(self._core, request))
+        payload.update(await context.application.process_request_async(request))
+        if not authorize_app_request(context.application, request, payload, '/autoload.js').authorized:
+            await self._respond(
+                request, send, 403, b'Not authorized to access this application',
+                'text/plain', head=head
+            )
+            return
+
         app_path = self._argument(request, 'bokeh-app-path') or '/'
         absolute_url = self._argument(request, 'bokeh-absolute-url')
         server_url = None
@@ -792,13 +896,21 @@ class PanelASGI(BokehASGI):
             server_url = f'{uri.scheme}://{uri.netloc}'
 
         try:
-            session = await self._core.create_session(context, request)
+            session = await self._create_session(context, request)
         except SessionError as error:
             await self._respond(
                 request, send, error.status, error.reason.encode(), 'text/plain', head=head
             )
             return
 
+        with set_curdoc(session.document):
+            result = authorize_request(_app_route_path(request.path, '/autoload.js'), session=True)
+        if not result.authorized:
+            await self._respond(
+                request, send, 403, b'Not authorized to access this application',
+                'text/plain', head=head
+            )
+            return
         with set_curdoc(session.document):
             resources = Resources.from_bokeh(
                 self._core.resources(server_url, root_path=request.root_path), absolute=True
@@ -809,8 +921,18 @@ class PanelASGI(BokehASGI):
             )
         await self._respond(
             request, send, 200, js.encode(), 'application/javascript',
-            head=head, extra_headers=self._cors_headers(request)
+            head=head, extra_headers=[
+                *self._cors_headers(request), (b'cache-control', b'no-store')
+            ]
         )
+
+    def _cors_headers(  # type: ignore[override]
+        self, request: ServerRequest, preflight: bool = False
+    ) -> list[tuple[bytes, bytes]]:
+        allowlist = credential_allowlist(self._core.websocket_origins)
+        headers = autoload_cors_headers(request, allowlist, preflight=preflight)
+        headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+        return [(name.lower().encode(), value.encode()) for name, value in headers.items()]
 
     async def _root(self, request: ServerRequest, send: Send) -> None:
         if not await self._check_method(request, send):
@@ -885,7 +1007,7 @@ def warm_applications(apps: Mapping[str, BkApplication]) -> None:
     Runs each application once to warm up imports and caches.
     """
     for endpoint, app in apps.items():
-        if endpoint == '/admin':
+        if endpoint == config._admin_path:
             continue
         if config.autoreload:
             with record_modules(list(apps.values())):

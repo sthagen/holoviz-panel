@@ -67,6 +67,38 @@ class _TextInputBase(Widget):
       Width of this component. If sizing_mode is set to stretch
       or scale mode this will merely be used as a suggestion.""")
 
+    def __init__(self, **params):
+        if 'value' in params and 'value_input' not in params:
+            params['value_input'] = params['value']
+        super().__init__(**params)
+        self._internal_callbacks.append(
+            self.param.watch(self._sync_value_input, 'value')
+        )
+
+    def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
+        if (
+            'value' in params and 'value_input' not in params and
+            'value' not in self._param__private.syncing
+        ):
+            # _sync_value_input updates the parameter afterwards, syncing
+            # the model here sends both in one message.
+            params = dict(params, value_input=params['value'])
+        params = super()._process_param_change(params)
+        # The bokeh model only accepts str, None renders as an empty input
+        for key in ('value', 'value_input'):
+            if key in params and params[key] is None:
+                params[key] = ''
+        return params
+
+    def _sync_value_input(self, event):
+        # A `value` assigned from Python must also update `value_input`,
+        # otherwise pressing Enter in the browser submits the stale
+        # `value_input` and reverts `value`. Changes driven by the frontend
+        # arrive inside param's `_syncing` context and are left alone.
+        if 'value' in self._param__private.syncing:
+            return
+        self.value_input = event.new
+
     @classmethod
     def from_param(
         cls,
@@ -744,7 +776,9 @@ class _DatetimePickerBase(Widget):
     def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
         props = super()._process_param_change(params)
         if 'value' in props:
-            props['value'] = self._deserialize_value(self._convert_to_datetime(props['value']))
+            # Flatpickr must receive the new limits before the selection.
+            value = props.pop('value')
+            props['value'] = self._deserialize_value(self._convert_to_datetime(value))
         if 'min_date' in props:
             props['min_date'] = self._convert_to_datetime(props['min_date'])
         if 'max_date' in props:
@@ -788,6 +822,20 @@ class DatetimePicker(_DatetimePickerBase):
         return value
 
 
+class _DatetimeRange(param.DateRange):
+
+    __slots__ = ()
+
+    def _validate(self, val):
+        if isinstance(self.owner, _DatetimePickerBase):
+            # Batched updates defer the watcher that copies start/end into bounds.
+            self.bounds = tuple(
+                self.owner._convert_to_datetime(value)
+                for value in (self.owner.start, self.owner.end)
+            )
+        super()._validate(val)
+
+
 class DatetimeRangePicker(_DatetimePickerBase):
     """
     The `DatetimeRangePicker` allows selecting selecting a `datetime` range
@@ -804,7 +852,7 @@ class DatetimeRangePicker(_DatetimePickerBase):
     ... )
     """
 
-    value = param.DateRange(default=None, doc="""
+    value = _DatetimeRange(default=None, doc="""
         The current value""")
 
     mode = param.String('range', constant=True, doc="""
@@ -928,6 +976,13 @@ class ColorPicker(Widget):
     _widget_type: t.ClassVar[type[Model]] = _BkColorPicker
 
     _rename: t.ClassVar[Mapping[str, str | None]] = {'value': 'color'}
+
+    def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
+        params = super()._process_param_change(params)
+        # The bokeh model needs a color, None shows its default like on creation
+        if 'color' in params and params['color'] is None:
+            params['color'] = '#000000'
+        return params
 
 
 class _NumericInputBase(Widget):
@@ -1253,10 +1308,10 @@ class LiteralInput(Widget):
         props = super()._process_param_change(params)
         if 'value' in props:
             value = props['value']
-            if isinstance(value, str):
-                value = repr(value)
-            elif self.serializer == 'json':
+            if self.serializer == 'json':
                 value = json.dumps(value)
+            elif isinstance(value, str):
+                value = repr(value)
             else:
                 value = '' if value is None else str(value)
             props['value'] = value
@@ -1382,11 +1437,17 @@ class DatetimeInput(LiteralInput):
         if new is not None and ((self.start is not None and self.start > new) or
                                 (self.end is not None and self.end < new)):
             value = datetime.strftime(new, self.format)
-            start = datetime.strftime(self.start, self.format)
-            end = datetime.strftime(self.end, self.format)
+            start = None if self.start is None else datetime.strftime(self.start, self.format)
+            end = None if self.end is None else datetime.strftime(self.end, self.format)
+            if start is None:
+                bounds = f'on or before {end}'
+            elif end is None:
+                bounds = f'on or after {start}'
+            else:
+                bounds = f'between {start} and {end}'
             if event:
                 self.value = event.old
-            raise ValueError(f'DatetimeInput value must be between {start} and {end}, '
+            raise ValueError(f'DatetimeInput value must be {bounds}, '
                              f'supplied value is {value}')
 
     def _process_property_change(self, props: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -1456,7 +1517,7 @@ class DatetimeRangeInput(CompositeWidget):
         self._start = DatetimeInput(sizing_mode='stretch_width', margin=(5, 0, 0, 0))
         self._end = DatetimeInput(sizing_mode='stretch_width', margin=(5, 0, 0, 0))
         if 'value' not in params:
-            params['value'] = (params['start'], params['end'])
+            params['value'] = (params.get('start'), params.get('end'))
         super().__init__(**params)
         self._msg = ''
         self._composite.extend([self._text, self._start, self._end])

@@ -1,12 +1,18 @@
 import pathlib
 
 from bokeh.document import Document
-from bokeh.models import ImportedStyleSheet
+from bokeh.models import ImportedStyleSheet, InlineStyleSheet
 
+from panel.config import config
+from panel.custom import ReactiveESM
 from panel.io.resources import CDN_DIST, stylesheet_url
-from panel.io.state import state
-from panel.theme.base import BOKEH_DARK, Design, Inherit
-from panel.viewable import Viewable
+from panel.io.state import set_curdoc, state
+from panel.layout import Card, Column, Row
+from panel.theme import Bootstrap, Material, Native
+from panel.theme.base import (
+    BOKEH_DARK, DefaultTheme, Design, Inherit,
+)
+from panel.viewable import Children, Viewable
 from panel.widgets import FloatSlider, IntSlider, TextInput
 
 
@@ -128,8 +134,8 @@ def test_design_apply(document, comm):
 
     assert len(model.stylesheets) == 5
     s1, s2, s3, s4, s5 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -147,8 +153,8 @@ def test_design_apply_not_isolated(document, comm):
 
     assert len(model.stylesheets) == 4
     s1, s2, s3, s4 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -165,8 +171,8 @@ def test_design_apply_inherited(document, comm):
 
     assert len(model.stylesheets) == 5
     s1, s2, s3, s4, s5 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -185,8 +191,8 @@ def test_design_apply_url_inherited(document, comm):
 
     assert len(model.stylesheets) == 5
     s1, s2, s3, s4, s5 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -205,8 +211,8 @@ def test_design_apply_with_dark_theme(document, comm):
 
     assert len(model.stylesheets) == 5
     s1, s2, s3, s4, s5 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -226,8 +232,8 @@ def test_design_apply_with_dark_theme_not_isolated(document, comm):
 
     assert len(model.stylesheets) == 4
     s1, s2, s3, s4 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert _is_loading_css(s2.url)
     assert isinstance(s3, ImportedStyleSheet)
@@ -246,8 +252,8 @@ def test_design_apply_with_dist_url(document, comm):
 
     assert len(model.stylesheets) == 5
     s1, s2, s3, s4, s5 = model.stylesheets
-    assert isinstance(s1, str)
-    assert 'pn-loading' in s1
+    assert isinstance(s1, InlineStyleSheet)
+    assert 'pn-loading' in s1.css
     assert isinstance(s2, ImportedStyleSheet)
     assert s2.url.startswith('https://mock.holoviz.org/css/loading.css?v')
     assert isinstance(s3, ImportedStyleSheet)
@@ -345,3 +351,249 @@ def test_design_apply_recreates_destroyed_stylesheets(document, comm):
             assert stylesheet_url(stylesheet) is not None
             assert id(stylesheet) not in stale_ids
     assert all(stylesheet_url(sts) is not None for sts in cache.values())
+
+
+def test_design_follows_config_after_creation():
+    widget = TextInput()
+
+    with config.set(design=Material):
+        assert isinstance(widget._design, Material)
+    assert isinstance(widget._design, Native)
+    assert widget.design is None
+
+
+def test_design_follows_session_config_after_creation(server_document):
+    widget = TextInput()
+    config.design = Material
+
+    assert isinstance(widget._design, Material)
+    with set_curdoc(Document()):
+        assert isinstance(widget._design, Native)
+
+
+def _imported_urls(model):
+    return [s.url for s in model.stylesheets if isinstance(s, ImportedStyleSheet)]
+
+
+def test_design_update_resolves_config_of_model_document():
+    doc1, doc2 = Document(), Document()
+    widget = TextInput()
+    with set_curdoc(doc1):
+        config.design = Material
+        model1 = widget.get_root(doc1)
+    with set_curdoc(doc2):
+        config.design = Bootstrap
+        model2 = widget.get_root(doc2)
+
+    with set_curdoc(doc2):
+        widget.stylesheets = [':host { color: red; }']
+
+    assert any(url.endswith('/bundled/theme/material.css') for url in _imported_urls(model1))
+    assert not any(url.endswith('/bundled/theme/bootstrap.css') for url in _imported_urls(model1))
+    assert any(url.endswith('/bundled/theme/bootstrap.css') for url in _imported_urls(model2))
+    assert not any(url.endswith('/bundled/theme/material.css') for url in _imported_urls(model2))
+
+
+def test_design_follows_config_theme():
+    widget = TextInput()
+
+    with config.set(design=Material, theme='dark'):
+        assert widget._design.theme._name == 'dark'
+
+
+def test_explicit_design_does_not_follow_config():
+    widget = TextInput(design=Bootstrap)
+
+    with config.set(design=Material):
+        assert isinstance(widget._design, Bootstrap)
+
+
+def test_explicit_none_design_does_not_follow_config():
+    widget = TextInput(design=None)
+
+    with config.set(design=Material):
+        assert isinstance(widget._design, Native)
+
+
+def test_design_set_to_none_does_not_follow_config():
+    widget = TextInput(design=Bootstrap)
+    widget.design = None
+
+    with config.set(design=Material):
+        assert isinstance(widget._design, Native)
+
+
+def test_design_configured_after_creation_applies_at_render(document, comm):
+    widget = TextInput()
+
+    with config.set(design=Material):
+        model = widget.get_root(document, comm=comm)
+
+    urls = [s.url for s in model.stylesheets if isinstance(s, ImportedStyleSheet)]
+    assert any(url.endswith('/bundled/theme/material.css') for url in urls)
+
+
+def test_theme_stylesheets_cached_per_theme():
+    theme = DefaultTheme()
+
+    stylesheets = Native._theme_stylesheets(theme)
+    assert stylesheets == [f'{CDN_DIST}bundled/theme/default.css']
+    assert Native._theme_stylesheets(theme) is stylesheets
+    assert Material._theme_stylesheets(theme) is not stylesheets
+
+    # Changing the theme CSS invalidates the cached stylesheets
+    theme.css = pathlib.Path(__file__).parent / 'test.css'
+    updated = Native._theme_stylesheets(theme)
+    assert updated is not stylesheets
+    assert len(updated) == 2
+    assert updated[0] == stylesheets[0]
+
+
+class ChildModifierDesign(Design):
+
+    modifiers = {
+        Column: {'children': {'margin': (7, 7)}},
+        TextInput: {'styles': {'color': 'green'}},
+    }
+
+
+class ESMWithChildren(ReactiveESM):
+
+    objects = Children()
+
+
+def _render_with_hook(layout, design, document, comm):
+    layout._hooks.append(design._apply_hooks)
+    return layout.get_root(document, comm=comm)
+
+def _count_modifiers(monkeypatch):
+    styled = []
+    apply_modifiers = Design._apply_modifiers.__func__
+
+    def counting(cls, viewable, *args, **kwargs):
+        styled.append(viewable)
+        return apply_modifiers(cls, viewable, *args, **kwargs)
+
+    monkeypatch.setattr(Design, '_apply_modifiers', classmethod(counting))
+    return styled
+
+def _stylesheet_urls(model):
+    return [s.url for s in model.stylesheets if isinstance(s, ImportedStyleSheet)]
+
+def test_design_hooks_style_appended_children(document, comm):
+    design = DesignTest()
+    col = Column(TextInput())
+    root = _render_with_hook(col, design, document, comm)
+    ref = root.ref['id']
+
+    new = TextInput()
+    col.append(Row(new))
+
+    model = new._models[ref][0]
+    assert model.styles == {'color': 'green'}
+    assert any(url.endswith('foo.css') for url in _stylesheet_urls(model))
+    assert new._design is design
+    assert col[1]._design is design
+
+def test_design_hooks_skip_retained_children(document, comm, monkeypatch):
+    design = DesignTest()
+    rows = [Row(TextInput(), TextInput()) for _ in range(3)]
+    col = Column(*rows)
+    # Without a comm the stylesheets are not inlined on every update
+    root = _render_with_hook(col, design, document, None)
+    ref = root.ref['id']
+    retained = {id(o): list(o._models[ref][0].stylesheets) for o in col.select()}
+
+    styled = _count_modifiers(monkeypatch)
+    new = Row(TextInput())
+    col.append(new)
+    assert styled == [new, new[0]]
+
+    styled.clear()
+    col.pop(0)
+    assert styled == []
+
+    for o in col.select():
+        if id(o) in retained:
+            assert o._models[ref][0].stylesheets == retained[id(o)]
+
+def test_design_hooks_replace_child(document, comm, monkeypatch):
+    design = DesignTest()
+    col = Column(TextInput(), Row(TextInput()))
+    root = _render_with_hook(col, design, document, comm)
+    ref = root.ref['id']
+
+    styled = _count_modifiers(monkeypatch)
+    new = TextInput()
+    col[1] = new
+
+    assert styled == [new]
+    assert new._models[ref][0].styles == {'color': 'green'}
+
+def test_design_hooks_nested_layout(document, comm, monkeypatch):
+    design = DesignTest()
+    inner = Column(TextInput())
+    col = Column(Row(inner, TextInput()), TextInput())
+    root = _render_with_hook(col, design, document, comm)
+    ref = root.ref['id']
+
+    styled = _count_modifiers(monkeypatch)
+    new = Row(TextInput())
+    inner.append(new)
+
+    assert styled == [new, new[0]]
+    assert new[0]._models[ref][0].styles == {'color': 'green'}
+
+def test_design_hooks_apply_child_modifiers_to_appended_children(document, comm):
+    design = ChildModifierDesign()
+    col = Column(TextInput())
+    root = _render_with_hook(col, design, document, comm)
+    ref = root.ref['id']
+
+    new = TextInput()
+    col.append(new)
+
+    model = new._models[ref][0]
+    assert model.margin == (7, 7)
+    assert model.styles == {'color': 'green'}
+
+def test_design_hooks_fall_back_for_custom_select(document, comm, monkeypatch):
+    design = DesignTest()
+    card = Card(TextInput())
+    root = _render_with_hook(card, design, document, comm)
+    ref = root.ref['id']
+
+    styled = _count_modifiers(monkeypatch)
+    new = TextInput()
+    card.append(new)
+
+    assert card in styled and new in styled
+    assert new._models[ref][0].styles == {'color': 'green'}
+
+def test_design_hooks_reactive_esm_children(document, comm, monkeypatch):
+    design = DesignTest()
+    esm = ESMWithChildren(objects=[TextInput()])
+    root = _render_with_hook(esm, design, document, comm)
+    ref = root.ref['id']
+
+    styled = _count_modifiers(monkeypatch)
+    new = TextInput()
+    esm.objects = esm.objects + [new]
+
+    assert styled == [new]
+    assert new._models[ref][0].styles == {'color': 'green'}
+
+def test_design_hooks_without_document(document, comm):
+    design = DesignTest()
+    col = Column(TextInput())
+    root = col.get_root(document, comm=comm)
+    ref = root.ref['id']
+    new = TextInput()
+    col.objects = col.objects + [new]
+    document.remove_root(root)
+    assert root.document is None
+
+    design._apply_hooks(col, root, col, [col[0]._models[ref][0]])
+
+    assert new._models[ref][0].styles == {'color': 'green'}
+    assert col[0]._models[ref][0].styles == {}

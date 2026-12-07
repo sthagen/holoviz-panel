@@ -19,11 +19,16 @@ from bokeh.server.auth_provider import AuthProvider
 from bokeh.util.token import get_token_payload
 from tornado.auth import OAuth2Mixin
 from tornado.httpclient import HTTPError as HTTPClientError, HTTPRequest
-from tornado.web import HTTPError, RequestHandler, decode_signed_value
+from tornado.web import (
+    HTTPError, RequestHandler, create_signed_value, decode_signed_value,
+)
 from tornado.websocket import WebSocketHandler
 
 from .config import config
 from .entry_points import entry_points_for
+from .io.proxy import (
+    external_path, external_url, normalize_root_path, server_path,
+)
 from .io.resources import (
     BASIC_LOGIN_TEMPLATE, CDN_DIST, ERROR_TEMPLATE, LOGOUT_TEMPLATE, _env,
 )
@@ -34,6 +39,7 @@ log = logging.getLogger(__name__)
 
 STATE_COOKIE_NAME = 'panel-oauth-state'
 CODE_COOKIE_NAME = 'panel-oauth-code'
+AUTH_COOKIES = ('user', 'id_token', 'access_token', 'refresh_token', 'oauth_expiry')
 
 # Keys in ``config.oauth_extra_params`` that the provider implementations
 # consume internally (to build provider URLs, scopes, etc.) and which must
@@ -115,26 +121,98 @@ def _deserialize_state(b64_state):
         return {}
 
 
+def _encode_user_data(user: str, user_data: dict[str, t.Any]) -> str | None:
+    """
+    Serializes the OAuth tokens refreshed for a user so they can be handed
+    to the websocket connection through the session token. The payload is
+    bound to the user and signed with the cookie secret, since the session
+    token passes through the client.
+    """
+    if not (config.cookie_secret and user_data) or user == 'guest':
+        return None
+    payload = json.dumps({'user': user, 'user_data': user_data}).encode('utf-8')
+    if state.encryption:
+        payload = state.encryption.encrypt(payload)
+    return create_signed_value(config.cookie_secret, 'oauth_user_data', payload).decode('ascii')
+
+
+def _decode_user_data(value: t.Any, user: str) -> dict[str, t.Any] | None:
+    """
+    Validates and deserializes OAuth tokens encoded by _encode_user_data,
+    returning None unless they were issued for the given user.
+    """
+    if not (config.cookie_secret and isinstance(value, str)) or user == 'guest':
+        return None
+    try:
+        payload = decode_signed_value(
+            config.cookie_secret, 'oauth_user_data', value, max_age_days=config.oauth_expiry
+        )
+        if payload is None:
+            return None
+        if state.encryption:
+            payload = state.encryption.decrypt(payload)
+        decoded = json.loads(payload)
+    except Exception:
+        return None
+    if not isinstance(decoded, dict) or decoded.get('user') != user:
+        return None
+    user_data = decoded.get('user_data')
+    if not isinstance(user_data, dict) or not user_data.get('access_token'):
+        return None
+    return user_data
+
+
 @t.overload
-def _validate_next_url(next_url: str) -> str: ...
+def _validate_next_url(next_url: str, handler: RequestHandler | None = None) -> str: ...
 @t.overload
-def _validate_next_url(next_url: None) -> None: ...
-def _validate_next_url(next_url: str | None) -> str | None:
+def _validate_next_url(next_url: None, handler: RequestHandler | None = None) -> None: ...
+def _validate_next_url(next_url: str | None, handler: RequestHandler | None = None) -> str | None:
     """
     Validate that next_url is a same-origin path. Raises HTTPError(400)
-    if it carries a scheme, netloc, or backslash (which some browsers
-    treat as '/'). Returns the (possibly base_url-prefixed) value, or
-    None when the input is empty.
+    if it carries a scheme, netloc, backslash (which some browsers
+    treat as '/'), control characters, or starts with two or more
+    slashes. Returns the value, prefixed with the root path the server
+    is proxied on if it does not include it yet, or None when the input
+    is empty. The root path a proxy declares in its headers is only
+    known if the request ``handler`` is given.
     """
     if not next_url:
         return None
     urlinfo = urlparse.urlparse(next_url)
-    if urlinfo.scheme or urlinfo.netloc or '\\' in next_url:
+    # urlparse only finds a netloc after exactly two slashes, while browsers
+    # skip any run of slashes, resolving '///evil.com' to https://evil.com.
+    if (
+        urlinfo.scheme or urlinfo.netloc or '\\' in next_url
+        or not next_url.isprintable() or next_url.lstrip(' ').startswith('//')
+    ):
         log.warning("Rejecting tampered next_url: %r", next_url)
         raise HTTPError(400, "Invalid next url")
-    if state.base_url and not next_url.startswith(state.base_url):
-        next_url = next_url.replace('/', state.base_url, 1)
+    if handler is not None:
+        return external_path(handler, next_url)
+    root = normalize_root_path(state.base_url)
+    if root and next_url != root and not next_url.startswith((f'{root}/', f'{root}?')):
+        next_url = root + next_url
     return next_url
+
+
+def _default_next_url(handler: RequestHandler) -> str:
+    return f'{server_path(handler)}/'
+
+
+def cookie_options(handler: RequestHandler, path: str | None = None) -> dict[str, t.Any]:
+    """
+    The attributes of the cookies set during authentication. Like the admin
+    cookie they are HttpOnly, SameSite=Lax and Secure on https requests. The
+    request protocol reflects the X-Forwarded-Proto header of a TLS
+    terminating proxy when serving with ``--use-xheaders``.
+    """
+    options: dict[str, t.Any] = {
+        'httponly': True, 'samesite': 'Lax',
+        'path': config.cookie_path if path is None else path,
+    }
+    if handler.request.protocol == 'https':
+        options['secure'] = True
+    return options
 
 
 class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
@@ -170,7 +248,7 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
     def _redirect_uri(self):
         if config.oauth_redirect_uri:
             return config.oauth_redirect_uri
-        return f"{self.request.protocol}://{self.request.host}{state.base_url[:-1]}"
+        return external_url(self)
 
     async def get_authenticated_user(self, redirect_uri, client_id, state,
                                      client_secret=None, code=None):
@@ -364,7 +442,8 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
 
     def set_state_cookie(self, state):
         self.set_secure_cookie(
-            STATE_COOKIE_NAME, state, expires_days=config.oauth_expiry, httponly=True
+            STATE_COOKIE_NAME, state, expires_days=config.oauth_expiry,
+            **cookie_options(self, path='/')
         )
 
     def get_state(self):
@@ -372,9 +451,9 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
         root_url = self.request.uri.replace(self._login_endpoint, '').split('?')[0]
         if not root_url.endswith('/'):
             root_url += '/'
-        next_url = _validate_next_url(self.get_argument('next', root_url))
+        next_url = _validate_next_url(self.get_argument('next', root_url), self)
         return _serialize_state(
-            {'state_id': uuid.uuid4().hex, 'next_url': next_url or state.base_url}
+            {'state_id': uuid.uuid4().hex, 'next_url': next_url or _default_next_url(self)}
         )
 
     def get_code(self):
@@ -385,12 +464,13 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
 
     def get_code_cookie(self):
         code = (self.get_secure_cookie(CODE_COOKIE_NAME, max_age_days=config.oauth_expiry) or b'').decode('utf8', 'replace')
-        self.clear_cookie(CODE_COOKIE_NAME)
+        self.clear_cookie(CODE_COOKIE_NAME, path='/')
         return code
 
     def set_code_cookie(self, code):
         self.set_secure_cookie(
-            CODE_COOKIE_NAME, code, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path
+            CODE_COOKIE_NAME, code, expires_days=config.oauth_expiry,
+            **cookie_options(self, path='/')
         )
 
     async def get(self):
@@ -425,7 +505,7 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
         # Seek the authorization
         cookie_state = self.get_state_cookie()
         if code:
-            if cookie_state != url_state:
+            if not cookie_state or cookie_state != url_state:
                 log.warning("OAuth state mismatch: %s != %s", cookie_state, url_state)
                 raise HTTPError(401, "OAuth state mismatch. Please restart the authentication flow.", reason='state mismatch')
 
@@ -441,7 +521,7 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
             if user is None:
                 raise HTTPError(403, "Permissions unknown.")
             log.debug("%s authorized user, redirecting to app.", type(self).__name__)
-            self.redirect(decoded_state.get('next_url', state.base_url))
+            self.redirect(decoded_state.get('next_url', _default_next_url(self)))
         else:
             # Redirect for user authentication
             params['state'] = decoded_state = self.get_state()
@@ -463,8 +543,8 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
                 log.error("%s token payload did not contain expected %r.",
                           type(handler).__name__, user_key)
                 raise HTTPError(401, "OAuth token payload missing user information")
-            handler.clear_cookie('is_guest')
-            handler.set_secure_cookie('user', user, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+            handler.clear_cookie('is_guest', path=config.cookie_path)
+            handler.set_secure_cookie('user', user, expires_days=config.oauth_expiry, **cookie_options(handler))
         else:
             user = None
 
@@ -474,14 +554,14 @@ class OAuthLoginHandler(tornado.web.RequestHandler, OAuth2Mixin):
                 id_token = state.encryption.encrypt(id_token.encode('utf-8'))
             if refresh_token:
                 refresh_token = state.encryption.encrypt(refresh_token.encode('utf-8'))
-        handler.set_secure_cookie('access_token', access_token, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+        handler.set_secure_cookie('access_token', access_token, expires_days=config.oauth_expiry, **cookie_options(handler))
         if id_token:
-            handler.set_secure_cookie('id_token', id_token, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+            handler.set_secure_cookie('id_token', id_token, expires_days=config.oauth_expiry, **cookie_options(handler))
         if expires_in:
             now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
-            handler.set_secure_cookie('oauth_expiry', str(int(now_ts + expires_in)), expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+            handler.set_secure_cookie('oauth_expiry', str(int(now_ts + expires_in)), expires_days=config.oauth_expiry, **cookie_options(handler))
         if refresh_token:
-            handler.set_secure_cookie('refresh_token', refresh_token, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+            handler.set_secure_cookie('refresh_token', refresh_token, expires_days=config.oauth_expiry, **cookie_options(handler))
         if user and user in state._oauth_user_overrides:
             state._oauth_user_overrides.pop(user, None)
         return user
@@ -579,9 +659,9 @@ class PasswordLoginHandler(GenericLoginHandler):
         except Exception:
             errormessage = ""
 
-        next_url = _validate_next_url(self.get_argument('next', None))
+        next_url = _validate_next_url(self.get_argument('next', None), self)
         if next_url:
-            self.set_cookie("next_url", next_url)
+            self.set_cookie("next_url", next_url, **cookie_options(self, path='/'))
         html = self._login_template.render(
             errormessage=errormessage,
             PANEL_CDN=CDN_DIST
@@ -597,7 +677,7 @@ class PasswordLoginHandler(GenericLoginHandler):
             username=username,
             password=password
         )
-        next_url = _validate_next_url(self.get_cookie("next_url", state.base_url))
+        next_url = _validate_next_url(self.get_cookie("next_url", _default_next_url(self)), self)
         self.redirect(next_url)
 
 
@@ -621,7 +701,7 @@ class CodeChallengeLoginHandler(GenericLoginHandler):
         if user is None:
             raise HTTPError(403)
         log.debug("%s authorized user, redirecting to app.", type(self).__name__)
-        self.redirect(decoded_state.get('next_url', state.base_url))
+        self.redirect(decoded_state.get('next_url', _default_next_url(self)))
 
     def _authorize_redirect(self, redirect_uri):
         state = self.get_state()
@@ -704,7 +784,7 @@ class Auth0Handler(OAuthLoginHandler):
     def _OAUTH_LOGOUT_URL(self):
         subdomain = config.oauth_extra_params.get('subdomain', 'example')
         client_id = config.oauth_key
-        return_to = f'{self.request.protocol}://{self.request.host}/logout'
+        return_to = f'{external_url(self)}/logout'
         return self._OAUTH_LOGOUT_URL_.format(subdomain, client_id, return_to)
 
 
@@ -896,9 +976,9 @@ class BasicLoginHandler(RequestHandler):
             errormessage = self.get_argument("error")
         except Exception:
             errormessage = ""
-        next_url = _validate_next_url(self.get_argument('next', state.base_url))
+        next_url = _validate_next_url(self.get_argument('next', _default_next_url(self)), self)
         if next_url:
-            self.set_cookie("next_url", next_url)
+            self.set_cookie("next_url", next_url, **cookie_options(self, path='/'))
         html = self._login_template.render(
             login_endpoint=self._login_endpoint,
             errormessage=errormessage,
@@ -928,23 +1008,24 @@ class BasicLoginHandler(RequestHandler):
         auth = self._validate(username, password)
         if auth:
             self.set_current_user(username)
-            next_url = _validate_next_url(self.get_cookie("next_url", state.base_url))
+            next_url = _validate_next_url(self.get_cookie("next_url", _default_next_url(self)), self)
             self.redirect(next_url)
         else:
-            error_msg = "?error=" + tornado.escape.url_escape("Invalid username or password!")
-            self.redirect(self.request.uri + error_msg)
+            # A query-only reference resolves against the login page the
+            # browser is on, whatever path the proxy serves it under.
+            self.redirect("?error=" + tornado.escape.url_escape("Invalid username or password!"))
 
     def set_current_user(self, user):
         if not user:
-            self.clear_cookie("is_guest")
-            self.clear_cookie("user")
+            self.clear_cookie("is_guest", path=config.cookie_path)
+            self.clear_cookie("user", path=config.cookie_path)
             return
-        self.clear_cookie("is_guest")
-        self.set_secure_cookie("user", user, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+        self.clear_cookie("is_guest", path=config.cookie_path)
+        self.set_secure_cookie("user", user, expires_days=config.oauth_expiry, **cookie_options(self))
         id_token = base64url_encode(json.dumps({'user': user}))
         if state.encryption:
             id_token = state.encryption.encrypt(id_token.encode('utf-8'))
-        self.set_secure_cookie('id_token', id_token, expires_days=config.oauth_expiry, httponly=True, path=config.cookie_path)
+        self.set_secure_cookie('id_token', id_token, expires_days=config.oauth_expiry, **cookie_options(self))
 
 
 class LogoutHandler(tornado.web.RequestHandler):
@@ -954,11 +1035,8 @@ class LogoutHandler(tornado.web.RequestHandler):
     _logout_template = LOGOUT_TEMPLATE
 
     def get(self):
-        self.clear_cookie("user")
-        self.clear_cookie("id_token")
-        self.clear_cookie("access_token")
-        self.clear_cookie("refresh_token")
-        self.clear_cookie("oauth_expiry")
+        for cookie in ('user', 'id_token', 'access_token', 'refresh_token', 'oauth_expiry'):
+            self.clear_cookie(cookie, path=config.cookie_path)
         self.clear_cookie(STATE_COOKIE_NAME)
         html = self._logout_template.render(
             PANEL_CDN=CDN_DIST,
@@ -980,51 +1058,68 @@ class BasicAuthProvider(AuthProvider):
         if error_template is None:
             self._error_template = ERROR_TEMPLATE
         else:
-            with open(error_template) as f:
+            with open(error_template, encoding='utf-8') as f:
                 self._error_template = _env.from_string(f.read())
         if logout_template is None:
             self._logout_template = LOGOUT_TEMPLATE
         else:
-            with open(logout_template) as f:
+            with open(logout_template, encoding='utf-8') as f:
                 self._logout_template = _env.from_string(f.read())
         if login_template is None:
             self._login_template = BASIC_LOGIN_TEMPLATE
         else:
-            with open(login_template) as f:
+            with open(login_template, encoding='utf-8') as f:
                 self._login_template = _env.from_string(f.read())
         self._login_endpoint = login_endpoint or '/login'
         self._logout_endpoint = logout_endpoint or '/logout'
         self._guest_endpoints = guest_endpoints or []
+        if guest_endpoints and not config.oauth_guest_endpoints:
+            config.oauth_guest_endpoints = guest_endpoints  # type: ignore
 
+        state._on_session_created_internal.append(self._add_user)
         state.on_session_destroyed(self._remove_user)
         super().__init__()
 
-    def _remove_user(self, session_context):
-        guest_cookie = session_context.request.cookies.get('is_guest')
-        user_cookie = session_context.request.cookies.get('user')
-        if guest_cookie:
-            user = 'guest'
-        elif user_cookie:
-            user = decode_signed_value(
-                config.cookie_secret, 'user', user_cookie
-            )
-            if user:
-                user = user.decode('utf-8')
-        else:
-            user = None
-        if not user:
-            return
-        state._active_users[user] -= 1
-        if not state._active_users[user]:
-            del state._active_users[user]
+    @staticmethod
+    def _session_user(session_context) -> str | None:
+        request = session_context.request
+        return 'guest' if state._is_guest(request) else state._signed_user(request.cookies)
+
+    def _add_user(self, session_context) -> None:
+        if user := self._session_user(session_context):
+            state._active_users.setdefault(user, set()).add(session_context.id)
+
+    def _remove_user(self, session_context) -> str | None:
+        """
+        Removes the session from the user's active sessions and returns
+        the user if it was their last one.
+        """
+        user = self._session_user(session_context)
+        if not user or not (sessions := state._active_users.get(user)):
+            return None
+        sessions.discard(session_context.id)
+        if sessions:
+            return None
+        del state._active_users[user]
+        return user
 
     def _allow_guest(self, uri):
         if config.oauth_optional and not (uri == self._login_endpoint or '?code=' in uri):
             return True
-        for gep in self._guest_endpoints:
-            if uri == gep or uri == gep.rstrip('/') + '/ws':
-                return True
-        return False
+        path = uri.split('?', 1)[0]
+        return any(self._guest_endpoint_covers(gep, path) for gep in self._guest_endpoints)
+
+    @staticmethod
+    def _guest_endpoint_covers(gep, path):
+        # Only a trailing `/*` opts the endpoint into covering the paths below it,
+        # because a guest endpoint is an entry on an auth bypass list.
+        gep = gep.split('?', 1)[0]
+        subtree = gep.endswith('/*')
+        gep = gep.rstrip('*').rstrip('/')
+        if not gep:
+            # The root endpoint covers the root app and its websocket only
+            return path in ('/', '/ws')
+        return path == gep or path == gep + '/ws' or (subtree and path.startswith(gep + '/'))
 
     @property
     def get_user(self):
@@ -1034,12 +1129,16 @@ class BasicAuthProvider(AuthProvider):
                 user = user.decode('utf-8')
             elif self._allow_guest(request_handler.request.uri):
                 user = "guest"
-                request_handler.request.cookies["is_guest"] = "1"
+                for cookie in AUTH_COOKIES:
+                    request_handler.request.cookies.pop(cookie, None)
+                guest = request_handler.create_signed_value("is_guest", "1").decode('utf-8')
+                request_handler.request.cookies["is_guest"] = guest
                 if not is_websocket(request_handler):
-                    request_handler.set_cookie("is_guest", "1", expires_days=config.oauth_expiry, path=config.cookie_path)
+                    request_handler.set_cookie(
+                        "is_guest", guest, expires_days=config.oauth_expiry,
+                        **cookie_options(request_handler)
+                    )
 
-            if user and is_websocket(request_handler):
-                state._active_users[user] += 1
             return user
         return get_user
 
@@ -1079,7 +1178,9 @@ class OAuthProvider(BasicAuthProvider):
     def get_user_async(self):
         async def get_user(handler):
             user = super(OAuthProvider, self).get_user(handler)
-            if not config.oauth_refresh_tokens or user is None:
+            # Guests share one name, so tokens refreshed for one guest
+            # must never be stored where every other guest would read them.
+            if not config.oauth_refresh_tokens or user is None or user == 'guest':
                 return user
 
             # Try to obtain user oauth overrides from WS headers
@@ -1089,18 +1190,18 @@ class OAuthProvider(BasicAuthProvider):
                 protocol_header = handler.request.headers['Sec-Websocket-Protocol']
                 _, token = protocol_header.split(', ')
                 payload = get_token_payload(token)
-                if 'user_data' in payload:
-                    user_data = payload['user_data']
-                    if state.encryption:
-                        user_data = state.encryption.decrypt(user_data).decode('utf-8')
-                    user_data = json.loads(user_data)
+                user_data = _decode_user_data(payload.get('oauth_user_data'), user)
+                if user_data is not None:
                     state._oauth_user_overrides[user] = user_data
 
             now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
             expiry = None
             if user in state._oauth_user_overrides:
-                while not state._oauth_user_overrides[user]:
+                while state._oauth_user_overrides.get(user) == {}:
                     await asyncio.sleep(0.1)
+                if user not in state._oauth_user_overrides:
+                    log.debug("Token refresh failed, forcing user to reauthenticate.")
+                    return
                 user_state = state._oauth_user_overrides[user]
                 access_token = user_state['access_token']
                 if user_state['expiry']:
@@ -1200,31 +1301,16 @@ class OAuthProvider(BasicAuthProvider):
         return handler
 
     def _remove_user(self, session_context):
-        guest_cookie = session_context.request.cookies.get('is_guest')
-        user_cookie = session_context.request.cookies.get('user')
-        if guest_cookie:
-            user = 'guest'
-        elif user_cookie:
-            user = decode_signed_value(
-                config.cookie_secret, 'user', user_cookie
-            )
-            if user:
-                user = user.decode('utf-8')
-        else:
-            user = None
-        if not user:
-            return
-        state._active_users[user] -= 1
-        if not state._active_users[user]:
-            del state._active_users[user]
-            # Don't remove the user override when it is empty
-            # as this means it is being refreshed.
-            if state._oauth_user_overrides.get(user, False):
-                del state._oauth_user_overrides[user]
+        user = super()._remove_user(session_context)
+        # Don't remove the user override when it is empty
+        # as this means it is being refreshed.
+        if user and state._oauth_user_overrides.get(user, False):
+            del state._oauth_user_overrides[user]
+        return user
 
     def _schedule_refresh(self, expiry_ts, user, refresh_token, application, request):
-        if not state._active_users.get(user):
-            return
+        # A websocket that creates its session authenticates before the
+        # session exists, so liveness is only checked when the refresh runs.
         now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
         expiry_seconds = expiry_ts - now_ts - 60
         expiry_date = dt.datetime.now() + dt.timedelta(seconds=expiry_seconds) # schedule_task is in local TZ
@@ -1234,6 +1320,8 @@ class OAuthProvider(BasicAuthProvider):
             # session but only fire after they have since disconnected, so
             # re-check liveness at execution time rather than schedule time.
             if not state._active_users.get(user):
+                if state._oauth_user_overrides.get(user, False):
+                    del state._oauth_user_overrides[user]
                 return
             await self._scheduled_refresh(user, refresh_token, application, request)
 
@@ -1268,7 +1356,7 @@ class OAuthProvider(BasicAuthProvider):
         if user in state._oauth_user_overrides:
             if not state._oauth_user_overrides[user]:
                 # Token is already being refreshed await it
-                while not state._oauth_user_overrides[user]:
+                while state._oauth_user_overrides.get(user) == {}:
                     await asyncio.sleep(0.1)
                 return
             else:
@@ -1276,12 +1364,17 @@ class OAuthProvider(BasicAuthProvider):
         log.debug("%s refreshing tokens", type(self).__name__)
         state._oauth_user_overrides[user] = {}
         auth_handler = self.login_handler(application=application, request=request)
-        _, access_token, refresh_token, expires_in = await auth_handler._fetch_access_token(
-            client_id=config.oauth_key,
-            client_secret=config.oauth_secret,
-            refresh_token=refresh_token,
-            user=user
-        )
+        try:
+            _, access_token, refresh_token, expires_in = await auth_handler._fetch_access_token(
+                client_id=config.oauth_key,
+                client_secret=config.oauth_secret,
+                refresh_token=refresh_token,
+                user=user
+            )
+        except BaseException:
+            # Other requests wait for the empty placeholder to be filled
+            state._oauth_user_overrides.pop(user, None)
+            raise
         if access_token:
             log.debug("%s successfully refreshed access_token", type(self).__name__)
             now_ts = dt.datetime.now(dt.timezone.utc).timestamp()

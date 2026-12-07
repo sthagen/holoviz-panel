@@ -38,6 +38,56 @@ if t.TYPE_CHECKING:
 # links, definition lists) or which breaks line offsets (\r).
 _NON_LOCAL_SYNTAX = re.compile(r'\[\^|\]:|^ {0,3}[:~][ \t]|\r', re.MULTILINE)
 
+def _math_plugin(md: MarkdownIt) -> None:
+    """
+    Keeps math delimited by $$ verbatim, since the client-side
+    MathJax pass runs on the rendered HTML and would otherwise see
+    markup generated from characters such as '*' inside the math.
+    """
+    from mdit_py_plugins.dollarmath import dollarmath_plugin
+    from mdit_py_plugins.dollarmath.index import math_inline_dollar
+
+    dollarmath_plugin(md, allow_labels=False, double_inline=True)
+
+    # The client only typesets $$, so single $ must stay ordinary text
+    # (e.g. currency) and keep its surrounding emphasis.
+    inline_rule = math_inline_dollar(True, True, True)
+
+    def double_only(state, silent):
+        if state.src[state.pos:state.pos + 2] != '$$':
+            return False
+        return inline_rule(state, silent)
+
+    md.inline.ruler.at('math_inline', double_only)
+
+    def raw(delimiter, block=False):
+        def render(self, tokens, idx, options, env):
+            math = escape(tokens[idx].content, quote=False)
+            return f'{delimiter}{math}{delimiter}\n' if block else f'{delimiter}{math}{delimiter}'
+        return render
+
+    md.add_render_rule('math_inline_double', raw('$$'))
+    md.add_render_rule('math_block', raw('$$', block=True))
+
+
+def _MathExtension():
+    from markdown.extensions import Extension
+    from markdown.inlinepatterns import InlineProcessor
+
+    class MathProcessor(InlineProcessor):
+        def handleMatch(self, m, data):
+            return m.group(0), m.start(0), m.end(0)
+
+    class MathExtension(Extension):
+        def extendMarkdown(self, md):
+            # Below backticks so code spans are left alone, above escapes so the math is not touched
+            md.inlinePatterns.register(MathProcessor(r'\$\$.+?\$\$', md), 'math', 185)
+
+    return MathExtension()
+
+
+_MATH_FENCE = re.compile(r'^ {0,3}\$\$', re.MULTILINE)
+
 _HEADING_ID = re.compile(r'<h[1-6][^>]*?\sid="([^"]*)"')
 
 
@@ -164,7 +214,7 @@ class HTMLBasePane(ModelPane):
 
     def _update(self, ref: str, model: Model) -> None:
         self._raw_html = None
-        props = self._get_properties(model.document)
+        props = self._get_rerender_properties(model.document)
         text = props.get('text')
         if (not self.enable_streaming or text is None or ref not in state._views
             or not isinstance(model, _BkHTML)):
@@ -573,7 +623,7 @@ class Str(HTMLBasePane):
         if obj is None or (isinstance(obj, str) and obj == ''):
             text = '<pre> </pre>'
         else:
-            text = '<pre>'+str(obj)+'</pre>'
+            text = '<pre>' + escape(str(obj)) + '</pre>'
         return self._escape_html(text)
 
 
@@ -627,8 +677,8 @@ class Markdown(HTMLBasePane):
 
     _rename: t.ClassVar[Mapping[str, str | None]] = {
         'hard_line_break': None, 'disable_anchors': None,
-        'dedent': None, 'disable_math': None, 'extensions': None,
-        'plugins': None, 'renderer': None, 'renderer_options': None
+        'dedent': None, 'extensions': None, 'plugins': None,
+        'renderer': None, 'renderer_options': None
     }
 
     _rerender_params: t.ClassVar[list[str]] = [
@@ -654,7 +704,7 @@ class Markdown(HTMLBasePane):
 
     @classmethod
     @functools.cache
-    def _get_parser(cls, renderer, plugins, hard_line_break=False, disable_anchors=True, **renderer_options):
+    def _get_parser(cls, renderer, plugins, hard_line_break=False, disable_anchors=True, disable_math=True, **renderer_options):
         if renderer == 'markdown':
             return None
         from markdown_it import MarkdownIt
@@ -669,7 +719,8 @@ class Markdown(HTMLBasePane):
                 from markdown.extensions.codehilite import CodeHilite
                 return CodeHilite(src=token, lang=langname).hilite()
             except Exception:
-                return token
+                # An empty result makes markdown-it escape the code itself
+                return ''
 
         if renderer == 'markdown-it':
             if hard_line_break and "breaks" not in renderer_options:
@@ -696,6 +747,8 @@ class Markdown(HTMLBasePane):
         )
         if not disable_anchors:
             parser = parser.use(anchors_plugin, permalink=True)
+        if not disable_math:
+            parser = parser.use(_math_plugin)
         for plugin in plugins:
             parser = parser.use(plugin)
         try:
@@ -725,7 +778,11 @@ class Markdown(HTMLBasePane):
         if self.renderer == 'markdown':
             import markdown
             self._block_cache = None
-            extensions = self.extensions + ['nl2br'] if self.hard_line_break else self.extensions
+            extensions = list(self.extensions)
+            if self.hard_line_break:
+                extensions.append('nl2br')
+            if not self.disable_math:
+                extensions.append(_MathExtension())
             return markdown.markdown(
                 obj,
                 extensions=extensions,
@@ -733,7 +790,8 @@ class Markdown(HTMLBasePane):
                 **self.renderer_options
             )
         parser = self._get_parser(
-            self.renderer, tuple(self.plugins), self.hard_line_break, self.disable_anchors, **self.renderer_options
+            self.renderer, tuple(self.plugins), self.hard_line_break,
+            self.disable_anchors, self.disable_math, **self.renderer_options
         )
         if self.renderer == 'markdown-it' and not self.plugins and not _NON_LOCAL_SYNTAX.search(obj):
             try:
@@ -769,6 +827,16 @@ class Markdown(HTMLBasePane):
             (i, token.map[0]) for i in range(len(tokens)-1, 0, -1)
             if (token := tokens[i]).level == 0 and token.map is not None
         ), (0, 0))
+        if split and not self.disable_math:
+            # An unclosed $$ block parses as plain paragraphs, which must
+            # not be committed before the closing delimiter arrives.
+            block, block_line = 0, 0
+            for i, token in enumerate(tokens[:split]):
+                if token.level == 0 and token.map is not None:
+                    block, block_line = i, token.map[0]
+                if token.type == 'inline' and _MATH_FENCE.search(token.content):
+                    split, line = block, block_line
+                    break
         render = parser.renderer.render
         stable_html = render(tokens[:split], parser.options, env) if split else ''
         tail_html = render(tokens[split:], parser.options, env)

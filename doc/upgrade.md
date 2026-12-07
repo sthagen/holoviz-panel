@@ -2,6 +2,95 @@
 
 Welcome to the Upgrade Guide for Panel! When we make backward-incompatible changes, we will provide a detailed guide on how you can update your application to be compatible with the latest changes.
 
+## Version 1.11
+
+Panel 1.11 makes pandas an optional dependency, lets the data components work with any DataFrame library supported by [Narwhals](https://narwhals-dev.github.io/narwhals/), and speeds up how updates and resources reach the browser. Most applications need no changes, but the sections below describe the changes in behavior you may notice.
+
+### pandas is optional
+
+pandas is no longer installed with Panel. It moved to the `recommended` extra, so `pip install "panel[recommended]"` still installs it, as does installing any library that depends on it, such as hvPlot or HoloViews. If your application uses pandas directly, declare it as a dependency of your own project or install it alongside Panel:
+
+```bash
+pip install panel pandas
+```
+
+Without pandas, `Tabulator`, the `DataFrame` widget, `Perspective` and `Vizzu` work with any eager DataFrame Narwhals supports, such as a Polars `DataFrame` or a PyArrow `Table`. A few features still require pandas: the [admin panel](how_to/profiling/admin), which raises an error asking you to install it, styling a `Tabulator` with a pandas `Styler` or its `style` accessor, `hierarchical` Tabulator tables, and the patched `pandas.read_csv` and `pandas.read_json` in Pyodide applications. The `DataFrame` pane converts other frames to pandas when it is available and otherwise renders a plain HTML table.
+
+### Polars, PyArrow and other DataFrames
+
+The data components no longer require their data to be a pandas DataFrame, and they never convert it to pandas, so `value`, `current_view` and `selected_dataframe` of a `Tabulator` return the type you passed in:
+
+```python
+import polars as pl
+import panel as pn
+
+df = pl.DataFrame({'name': ['A', 'B', 'C'], 'score': [3, 1, 2]})
+
+table = pn.widgets.Tabulator(df, selection=[1])
+table.selected_dataframe  # a polars DataFrame with the row for 'B'
+```
+
+pandas DataFrames behave exactly as before. Since Polars and PyArrow have no row index, rows of these frames are identified by their position in `value`: `selection`, `expanded`, the `row` of click and edit events and the keys of `patch` dictionaries are positions, `show_index` has no effect, `row_content` receives the row as a `dict`, and edits, `stream` and `patch` replace `value` with a new frame instead of modifying it in place. Lazy frames, e.g. a Polars `LazyFrame`, have to be collected first. The "Other DataFrame libraries" section of the [`Tabulator` reference](reference/widgets/Tabulator.md) has the details.
+
+### Event handling
+
+Panel now waits 20 ms instead of 50 ms for further changes from the browser before processing a change, which roughly halves the time between a user interaction and the resulting update. BokehJS already sends all the changes made in one browser tick as a single message, so this rarely affects batching. The value is a class attribute, so if an application depends on the old timing you can restore it globally:
+
+```python
+import panel as pn
+
+pn.reactive.Syncable._debounce = 50
+```
+
+Updates made from a thread that does not hold the Document lock, for instance in a periodic callback or an event handler running on the thread pool configured with `--num-threads`, are now applied together on the next tick of the event loop and sent to the browser in a single message. Every value is still sent, in the order it was set, so a sequence of updates is not collapsed into its last value. Updates made by a long-running synchronous callback triggered by a browser event, e.g. showing a spinner before a slow computation, once again reach the browser while the callback is still running, rather than only once it returns as in Panel 1.10. Setting `TextInput.value` from Python sends one message instead of two.
+
+### Resources, compression and caching
+
+Served pages load fewer resources. MathJax, by far the largest file, is only included when it is needed: when `pn.extension('mathjax')` was declared, when a `Markdown` pane, or an `HTML` pane with `disable_math=False`, contains math such as `$$e^{i\pi} + 1 = 0$$`, or when a Bokeh plot uses LaTeX labels. If math only appears in a later update, MathJax is loaded on demand. Templates no longer load their own JavaScript and CSS twice, and the `FastListTemplate` now also honors `font_url`. The CSS for the loading indicator is shared by all components on a page instead of being repeated on every model, so the `stylesheets` of a Bokeh model created by Panel now contain an `InlineStyleSheet` where they used to contain the raw CSS string.
+
+The Tornado server now compresses responses with gzip for clients that accept it, and Panel's versioned static resources are served with long-lived cache headers. If a reverse proxy in front of Panel already compresses responses, you can turn Panel's compression off when serving programmatically:
+
+```python
+pn.serve(app, compress=False)
+```
+
+See [Control when resources load](how_to/performance/resources) for more details.
+
+### CDN fallback for server resources
+
+With `resources='server'`, a page now requests a lazily loaded file from the CDN when loading it from Panel's `static/extensions/` routes fails. Panel's own files are retried from the CDN configured with `pn.config.cdn_root` (`PANEL_CDN_ROOT`), and files of other extensions from the CDN they register. Previously only Jupyter extension endpoint URLs fell back to the CDN. The fallback only fires after a failed request, so a server that serves its resources never contacts the CDN, and on an air-gapped network the CDN request simply fails as well. There is no option to turn it off, so if you chose server resources to avoid third-party requests, for example for privacy or because of intranet policies, make sure the extension routes are served for every page.
+
+As a result, hosts that embed Panel output but rewrite or do not serve Panel's extension routes, such as Shiny through jupyter_bokeh and shinywidgets, now render lazily loaded components like `ECharts` instead of leaving them blank.
+
+### OAuth redirect URI with a prefix or behind a reverse proxy
+
+As of Panel 1.11 the redirect URI Panel sends to an OAuth provider by default is the public URL of the server root, built from the protocol and host of the request, the `--root-path` and the `--prefix`. Two setups produce a different redirect URI than before:
+
+- With `--prefix` the redirect URI now includes the prefix, e.g. `https://example.org/prefix` instead of `https://example.org`.
+- With `--use-xheaders` behind a reverse proxy that sends the `X-Forwarded-Host` or `X-Forwarded-Prefix` (or `X-Script-Name`) headers, the redirect URI uses the forwarded host and path prefix, e.g. `https://example.org/myapp` instead of `https://internal-host:5006`.
+
+OAuth providers require the redirect URI to match the registered one exactly. If you registered the old value, either register the new one with your provider or keep the old one by passing it with `--oauth-redirect-uri` (or `PANEL_OAUTH_REDIRECT_URI`). Deployments that already set `--oauth-redirect-uri` are not affected. Without `--use-xheaders` the forwarded headers are ignored as before. See [Configuring a reverse proxy](how_to/server/proxy) for the supported setups.
+
+### Smaller changes
+
+- `pn.state.as_cached` now forwards the third positional argument to the cached function. Pass the cache lifetime by keyword, for example `ttl=60`.
+- The `high_dpi` option of the `Matplotlib` pane, which is enabled by default, works again for PNG output: figures are rendered at twice their `dpi` and displayed at the same size as before, so they look sharp on high-resolution screens. The images are about two to three times larger; set `high_dpi=False` to restore the previous output. This also applies to Matplotlib plots rendered by the `HoloViews` pane.
+- When an async function or async generator is rendered with `pn.panel` (or `pn.param.ParamFunction` and `ParamMethod`) and `loading_indicator=True`, the loading indicator now stays visible until it has finished, instead of disappearing as soon as it started.
+- `pn.config.admin_endpoint` and the `PANEL_ADMIN_ENDPOINT` environment variable are now honored by `panel serve --admin` and `pn.serve(admin=True)`. If you set one of them before, the admin panel moves from `/admin` to the configured endpoint. `--admin-endpoint` still takes precedence.
+- `Tabulator` header filters enabled with `header_filters=True` now show a placeholder, e.g. "Filter by name...". Pass a `placeholder` in a per-column filter definition to change it.
+- A `jscallback` registered on a parameter that only exists in Python, such as `row_height` on a `Tabulator`, raises a `ValueError` naming the parameter when the component is rendered, where it previously failed with an `AttributeError`. `Tabulator.jscallback(selection=...)` is now supported.
+- `pn.serve(..., start=False)` and `get_server(..., start=False)` no longer install a SIGINT handler, so an application that embeds the server keeps its own Ctrl+C handling.
+- Setting `pn.state.location.reload = True` while the application is built now takes effect, and setting it back to `False` no longer reloads the page.
+- A `Param` pane renders a `param.DateRange` or `param.CalendarDateRange` with bounds but without a default as a slider spanning the bounds. The parameter stays `None` until the user selects a range.
+- The `TextEditor` widget loads Quill from the CDN configured with `pn.config.npm_cdn` (`PANEL_NPM_CDN`).
+- Panel reads and writes application, setup and template files as UTF-8 on every platform. On Windows it previously used the locale encoding, which broke files containing non-ASCII text.
+
+### Deprecations
+
+#### `TerminalSubprocess` options
+
+`Terminal.subprocess.run` now replaces the forked child process with the command instead of calling `subprocess.run` inside it, so none of the server's exit handlers run in the child. Only the `cwd`, `env`, `executable` and `shell` options in `Terminal.subprocess.kwargs` (or passed to `run`) are still supported. Any other option, such as `timeout` or `check`, emits a deprecation warning and is ignored. Support for these options will be removed entirely in Panel 2.0, so drop them from your code.
+
 ## Version 1.10
 
 Panel 1.10.0 requires Bokeh 3.10 and serves its applications on its own [ASGI](https://asgi.readthedocs.io/) application in addition to the existing Tornado server. This means the FastAPI and Django integrations are now implemented in Panel itself, so the `bokeh-fastapi` and `bokeh-django` packages are no longer used and are no longer installed by `panel[fastapi]` or the new `panel[django]` extra. If your environment pins either of them you can remove them.
@@ -19,7 +108,7 @@ pn.ui.widgets.Button(label='Run')   # same class
 pn.ui.Tabulator(value=pd.DataFrame({'value': [1, 2]}))  # classic component, re-exported unchanged
 ```
 
-Material components can be mixed with classic components in an app. Panel 1.9 added `label` as an alias for `name` on classic components, so you can adopt that spelling before switching namespaces. We have made a best effort to keep classic and Material components compatible, but they are not 1:1 everywhere. Check {ref}`panel-ui-compatibility` for known parameter and default differences, and test callback behavior before replacing a classic widget. Importing `panel.ui` selects the Material UI design if you have not explicitly configured another design. To keep a chosen design, set it before importing `panel.ui`.
+Material components can be mixed with classic components in an app. Panel 1.9 added `label` as an alias for `name` on classic components, so you can adopt that spelling before switching namespaces. We have made a best effort to keep classic and Material components compatible, but they are not 1:1 everywhere. Check {ref}`panel-ui-compatibility` for known parameter and default differences, and test callback behavior before replacing a classic widget. Using `panel.ui` selects the Material UI design if you have not explicitly configured another design. In a served application only the sessions that use `panel.ui` switch, so classic applications served from the same process keep their design. To keep a chosen design, set it before using `panel.ui`. `pn.ui.Param` and `pn.ui.HoloViews` always generate Material UI widgets, whichever design is active, while `pn.Param` and `pn.pane.HoloViews` generate widgets for the active design. `pn.ui.panel` works like `pn.panel` but renders Parameterized and HoloViews objects with the `pn.ui` panes.
 
 #### Migrate Python files
 
@@ -34,7 +123,7 @@ panel migrate --fix my_app/
 
 `panel migrate` accepts Python files or directories, searched recursively for `*.py` files while skipping hidden directories such as `.venv` and `.pixi`, as well as `venv`, `node_modules`, `build` and `dist`. By default it only reports the proposed rewrites and exits with a non-zero status if anything would change. `--diff` also prints a unified diff, and `--fix` writes the changes to disk. The report lists rewrites and items that need manual review; a successful exit does not mean there are no manual review items.
 
-For example, a classic `pn.widgets.Button(name='Run')` call becomes `pn.ui.Button(label='Run')`. If the file does not already import `panel as pn`, the tool adds that import. Where supported, the tool also renames `button_type` to `color` and `button_style` to `variant`, maps the `solid` and `outline` variants of `RadioButtonGroup` and `CheckButtonGroup` to `contained` and `outlined` (the Material constructors also accept the classic spellings), converts `MenuButton(split=True)` to `SplitButton`, and replaces compatible classic template calls with `pn.ui.Page(...)`. Components imported from `panel_material_ui` are rewritten to the same class under `pn.ui`, and `panel_material_ui` imports left unused are removed. In files it migrates to `pn.ui`, it removes explicit selections of Panel's built-in designs so the app uses the Material UI design, and reports custom designs for manual review. Calls with unsupported parameters, argument unpacking, dynamic `variant` values, or template options that cannot be confirmed compatible are left unchanged and reported for manual review. The tool changes Python source, not notebooks.
+For example, a classic `pn.widgets.Button(name='Run')` call becomes `pn.ui.Button(label='Run')`. If the file does not already import `panel as pn`, the tool adds that import. Where supported, the tool also renames `button_type` to `color` and `button_style` to `variant`, maps the `solid` and `outline` variants of `RadioButtonGroup` and `CheckButtonGroup` to `contained` and `outlined` (the Material constructors also accept the classic spellings), renames `size` to `icon_size` on `ButtonIcon` and `ToggleIcon` (flagging calls that size the icon through `width` or `height` for review), converts `MenuButton(split=True)` to `SplitButton`, and replaces compatible classic template calls with `pn.ui.Page(...)`. Components imported from `panel_material_ui` are rewritten to the same class under `pn.ui`, and `panel_material_ui` imports left unused are removed. In files it migrates to `pn.ui`, it removes explicit selections of Panel's built-in designs so the app uses the Material UI design, and reports custom designs for manual review. Calls with unsupported parameters, argument unpacking, dynamic `variant` values, or template options that cannot be confirmed compatible are left unchanged and reported for manual review. The tool changes Python source, not notebooks.
 
 The tool rewrites Python calls, so it cannot migrate anything that depends on the classic DOM or Bokeh models. Material components render different markup, so custom `stylesheets`, `css_classes` and `config.raw_css` that target classic class names or model internals need to be rewritten by hand. The same applies to custom `Design` and `Theme` subclasses, template subclasses and Jinja templates, and to `jslink` and `jscallback` code that references properties of the classic models.
 
@@ -63,7 +152,7 @@ The following tables compare the public Param parameters of classic components w
 | `widgets.DatetimeRangeSlider` | `step=60000` | `step=60` |
 | `widgets.LoadingSpinner` | Boolean `value`, `size=125` | Number `value`, `size=40` |
 | `widgets.Select` | Integer `size` | Selector `size` |
-| `widgets.Switch` | Integer `width` | Boolean `width` |
+| `widgets.ButtonIcon`, `widgets.ToggleIcon` | `size` sets the icon's CSS font-size, and without it the icon scales to `width`/`height` | `size` is the MUI widget size; `icon_size` sets the icon size and `width`/`height` only size the widget |
 | `layout.Feed` | `load_buffer=50` | `load_buffer=10` |
 | `chat.ChatStep` | `margin=(5, 5, 5, 10)`, `sizing_mode=None` | `margin=(5, 0, 0, 0)`, `sizing_mode='stretch_width'` |
 
@@ -104,6 +193,20 @@ panel serve app.py --server fastapi
 The choices are `tornado` (the default, unchanged), `fastapi` and `asgi`, the latter running Panel's ASGI application under uvicorn without importing FastAPI. The ASGI implementations support everything the Tornado server does apart from the deprecated `--rest-provider`, `--enable-xsrf-cookies` and `--num-procs`, each of which fails with an error naming the option. Authentication, including all the OAuth providers, works on either implementation and the cookies are interoperable, so you can move between them without invalidating existing sessions.
 
 `--plugins` is supported on `--server fastapi`, but since the endpoints are no longer Tornado request handlers the plugin module has to declare a FastAPI `APIRouter` in a `ROUTER` variable rather than a list of `ROUTES`. A module may declare both and then be served on either implementation. See [Add custom endpoints](how_to/server/endpoints) for the details.
+
+### `Tabulator` and the `bokeh-tables` bundle
+
+`Tabulator` no longer uses Bokeh's `DataTable` models, so Panel only loads Bokeh's `bokeh-tables` bundle (about 500 KB) when a page needs it, i.e. when a `pn.widgets.DataFrame`, a HoloViews `Table` or a Bokeh `DataTable` is part of the initial layout of a served app or saved file. Notebooks always load it. If such a component is only added after the page has loaded, e.g. in a callback, request the bundle up front:
+
+```python
+pn.extension('bokeh-tables')
+```
+
+Bokeh `CellFormatter` and `CellEditor` instances passed to the `formatters` and `editors` of a `Tabulator` keep working, but they are now converted to plain specs and rendered by Panel itself:
+
+- `PercentEditor` and `TimeEditor` use Tabulator's own text input.
+- The `columns` of the underlying `DataTabulator` model are `TabulatorColumn` models holding the formatter and editor specs, rather than Bokeh `TableColumn` models. Code that inspects the model, e.g. in tests, needs to be updated.
+- Cell formatters and editors defined in a custom Bokeh extension are still rendered by their own views, and the bundle is loaded automatically when such an extension is used.
 
 ### Deprecations
 

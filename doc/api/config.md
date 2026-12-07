@@ -3,7 +3,7 @@
 The `pn.config` object holds global configuration options for Panel.
 
 The options can be set directly on the global config instance, via
-keyword arguments to [`pn.extension`](cheatsheet#pn-extension) or via environment variables.
+keyword arguments to [`pn.extension`](cheatsheet.md#pn-extension) or via environment variables.
 
 For example to set the `embed` option the following approaches can be used:
 
@@ -201,7 +201,8 @@ Default: False | Type: Boolean
 ### `inline` (`PANEL_INLINE`)
 
 Whether to inline JS and CSS resources. If disabled, resources
-are loaded from CDN if one is available.
+are loaded from CDN if one is available, or in a notebook from
+the Jupyter server extension, see `notebook_resources`.
 
 Default: True | Type: Boolean
 
@@ -263,6 +264,16 @@ Log level of Panel loggers
 
 Default: 'WARNING' | Type: Literal | Options: 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'
 
+### `notebook_resources` (`PANEL_NOTEBOOK_RESOURCES`)
+
+Where a notebook loads resources from if they are not inlined.
+`'jupyter'` loads them from Panel's Jupyter server extension, `'cdn'`
+from the CDN and `'auto'` from the Jupyter server extension if the
+Jupyter server running the kernel serves it. Resources the server
+extension cannot serve fall back to the CDN.
+
+Default: 'auto' | Type: Selector
+
 ### `notifications`
 
 Whether to enable notifications functionality.
@@ -305,7 +316,7 @@ Default: {} | Type: Dict
 
 ### `oauth_guest_endpoints` (`PANEL_OAUTH_GUEST_ENDPOINTS`)
 
-List of endpoints that can be accessed as a guest without authenticating.
+List of endpoints that can be accessed as a guest without authenticating. End an endpoint with `/*` to also cover the paths below it.
 
 Default: None | Type: List
 
@@ -336,7 +347,7 @@ Default: None | Type: Literal | Options: 'None'
 
 ### `oauth_redirect_uri` (`PANEL_OAUTH_REDIRECT_URI`)
 
-A redirect URI to provide to the OAuth provider.
+A redirect URI to provide to the OAuth provider. Defaults to the public URL of the server, including the root path it is proxied on and its prefix.
 
 Default: None | Type: String
 

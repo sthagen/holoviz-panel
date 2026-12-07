@@ -96,6 +96,27 @@ def test_markdown_pane(document, comm):
     pane._cleanup(model)
     assert pane._models == {}
 
+@pytest.mark.parametrize('disable_math', [False, True])
+def test_markdown_pane_disable_math_synced(document, comm, disable_math):
+    pane = Markdown("$$x^2$$", disable_math=disable_math)
+
+    model = pane.get_root(document, comm)
+
+    assert model.disable_math is disable_math
+    pane.disable_math = not disable_math
+    assert model.disable_math is not disable_math
+
+
+def test_markdown_pane_code_highlight_failure_escapes(document, comm):
+    pane = Markdown("```python\n<img src=x onerror=alert(1)>\n```")
+
+    with patch('markdown.extensions.codehilite.CodeHilite', side_effect=RuntimeError):
+        model = pane.get_root(document, comm)
+
+    assert '<img' not in html.unescape(model.text)
+    assert '&lt;img src=x onerror=alert(1)&gt;' in html.unescape(model.text)
+
+
 def test_markdown_pane_dedent(document, comm):
     pane = Markdown("    ABC")
 
@@ -418,16 +439,59 @@ def test_string_pane(document, comm):
     # Create pane
     model = pane.get_root(document, comm=comm)
     assert pane._models[model.ref['id']][0] is model
-    assert model.text == "&lt;pre&gt;&lt;h1&gt;Test&lt;/h1&gt;&lt;/pre&gt;"
+    assert model.text == "&lt;pre&gt;&amp;lt;h1&amp;gt;Test&amp;lt;/h1&amp;gt;&lt;/pre&gt;"
 
     # Replace Pane.object
     pane.object = "<h2>Test</h2>"
     assert pane._models[model.ref['id']][0] is model
-    assert model.text == "&lt;pre&gt;&lt;h2&gt;Test&lt;/h2&gt;&lt;/pre&gt;"
+    assert model.text == "&lt;pre&gt;&amp;lt;h2&amp;gt;Test&amp;lt;/h2&amp;gt;&lt;/pre&gt;"
 
     # Cleanup
     pane._cleanup(model)
     assert pane._models == {}
+
+@pytest.mark.parametrize('payload, expected', [
+    ('<img src=x onerror=alert(1)>', '<pre>&lt;img src=x onerror=alert(1)&gt;</pre>'),
+    ('<script>alert(1)</script>', '<pre>&lt;script&gt;alert(1)&lt;/script&gt;</pre>'),
+])
+def test_string_pane_escapes_markup(document, comm, payload, expected):
+    pane = Str(payload)
+    model = pane.get_root(document, comm=comm)
+    # The frontend decodes the transport encoding once before setting innerHTML
+    decoded = html.unescape(model.text)
+    assert decoded == expected
+    assert '<img' not in decoded
+    assert '<script' not in decoded
+
+@pytest.mark.parametrize('text', ['a & b', '&amp;', '&lt;b&gt; & <b>', "it's \"quoted\""])
+def test_string_pane_literal_text_round_trips(document, comm, text):
+    pane = Str(text)
+    model = pane.get_root(document, comm=comm)
+    inner = html.unescape(model.text)
+    assert inner.startswith('<pre>') and inner.endswith('</pre>')
+    assert html.unescape(inner[len('<pre>'):-len('</pre>')]) == text
+
+def test_string_pane_escapes_non_string_object(document, comm):
+    class Obj:
+        def __repr__(self):
+            return '<img src=x onerror=alert(1)>'
+
+    pane = Str(Obj())
+    model = pane.get_root(document, comm=comm)
+    assert html.unescape(model.text) == '<pre>&lt;img src=x onerror=alert(1)&gt;</pre>'
+
+def test_string_pane_stream_escapes_markup(document, comm):
+    pane = Str('<b>a', enable_streaming=True)
+    model = pane.get_root(document, comm=comm)
+    with _stream_events(document) as send_event:
+        pane.object = '<b>a</b><img src=x onerror=alert(1)>'
+    send_event.assert_called_once()
+    event = send_event.call_args.args[0]
+    assert event.model is model
+    assert '<' not in html.unescape(event.patch)
+    assert html.unescape(model.text) == (
+        '<pre>&lt;b&gt;a&lt;/b&gt;&lt;img src=x onerror=alert(1)&gt;</pre>'
+    )
 
 class NumpyEncoder(json.JSONEncoder):
 
@@ -501,6 +565,44 @@ def test_json_theme():
         assert JSON({"x": 1}, theme="light").theme == "light"
 
 
+@pytest.mark.parametrize('renderer', ['markdown-it', 'markdown'])
+def test_markdown_math_not_parsed_as_emphasis(renderer):
+    src = "$${(100+10)*2=220}$$ **NOT** $${100+10*2=120}$$ done"
+    html = Markdown(src, renderer=renderer)._render_markdown(src)
+    assert html.strip() == "<p>$${(100+10)*2=220}$$ <strong>NOT</strong> $${100+10*2=120}$$ done</p>"
+
+def test_markdown_math_block_not_parsed_as_emphasis():
+    src = "$$\na*b*c\n$$\n\n*hi*"
+    assert Markdown(src)._render_markdown(src) == "$$\na*b*c\n$$\n<p><em>hi</em></p>\n"
+
+def test_markdown_math_escapes_html():
+    src = "$$a<b & c$$"
+    assert Markdown(src)._render_markdown(src) == "$$a&lt;b &amp; c$$\n"
+
+@pytest.mark.parametrize('renderer', ['markdown-it', 'markdown'])
+def test_markdown_disable_math_keeps_emphasis(renderer):
+    src = "$$a*b$$ and $$c*d$$"
+    html = Markdown(src, renderer=renderer, disable_math=True)._render_markdown(src)
+    assert "<em>" in html
+
+@pytest.mark.parametrize('renderer', ['markdown-it', 'markdown'])
+def test_markdown_dollar_amounts_are_not_math(renderer):
+    src = "costs $5 and $10 for *x* and *y*"
+    html = Markdown(src, renderer=renderer)._render_markdown(src)
+    assert html.startswith("<p>costs $5 and $10 for <em>x</em> and <em>y</em></p>")
+
+@pytest.mark.parametrize('renderer', ['markdown-it', 'markdown'])
+def test_markdown_emphasis_between_dollar_amounts(renderer):
+    src = "costs $5 for *basic* and $10 for *pro*"
+    html = Markdown(src, renderer=renderer)._render_markdown(src)
+    assert html.strip() == "<p>costs $5 for <em>basic</em> and $10 for <em>pro</em></p>"
+
+@pytest.mark.parametrize('renderer', ['markdown-it', 'markdown'])
+def test_markdown_double_dollar_in_code_span_is_code(renderer):
+    src = "use `$$` and `$$` then *a* *b*"
+    html = Markdown(src, renderer=renderer)._render_markdown(src)
+    assert html.strip() == "<p>use <code>$$</code> and <code>$$</code> then <em>a</em> <em>b</em></p>"
+
 STREAM_DOCS = [
     "# Title\n\nSome *text* with `code`.\n\n- a\n- b\n\n  - nested\n\n```python\nx = 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
     "para\n- list interrupts\n\n> quote\nlazy\n\n    indented\n\n    code\n\nsetext\n===\n\n<div>\n\n*html*\n\n</div>\n\n```\nunclosed",
@@ -515,6 +617,31 @@ def test_markdown_incremental_render_matches_full_render(src, disable_anchors):
     for i in range(1, len(src)+1, 3):
         assert pane._render_markdown(src[:i]) == parser.render(src[:i])
     assert pane._render_markdown(src) == parser.render(src)
+
+MATH_STREAM_DOCS = [
+    "intro\n\n$$\na*b*c\n\nd*e*f\n$$\n\ntail\n",
+    "$$\na*b*c\n\n\nd*e*f\n$$\nafter *x*\n\n$$\ng*h*i\n\nj*k*l\n$$\n",
+    "> $$\n> a*b*c\n>\n> d*e*f\n> $$\n\ntail *t*\n",
+    "`$$` and *a*\n\n```\n$$\n*x*\n\n*y*\n```\n\nend *e*\n",
+]
+
+@pytest.mark.parametrize('src', MATH_STREAM_DOCS)
+@pytest.mark.parametrize('disable_math', [False, True])
+def test_markdown_incremental_render_matches_full_render_with_math(src, disable_math):
+    pane = Markdown(disable_math=disable_math, dedent=False)
+    fresh = lambda s: Markdown(disable_math=disable_math, dedent=False)._transform_object(s)
+    for i in range(1, len(src)+1):
+        assert pane._transform_object(src[:i]) == fresh(src[:i])
+    out = ''
+    pane = Markdown(disable_math=disable_math, dedent=False)
+    for line in src.splitlines(True):
+        out += line
+        assert pane._transform_object(out) == fresh(out)
+
+def test_markdown_incremental_render_caches_blocks_around_math():
+    pane = Markdown(disable_math=False, dedent=False)
+    pane._render_markdown("a\n\n$$\nx*y*z\n\nw\n$$\n\nb\n\nc")
+    assert pane._block_cache[1] == "a\n\n$$\nx*y*z\n\nw\n$$\n\nb\n\n"
 
 def test_markdown_incremental_render_caches_leading_blocks():
     pane = Markdown(dedent=False)

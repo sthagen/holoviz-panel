@@ -52,7 +52,7 @@ from .util import (
     param_name, recursive_parameterized, to_async_gen,
 )
 from .util.checks import is_dataframe, is_mpl_axes, is_series
-from .viewable import Layoutable, Viewable
+from .viewable import Layoutable, Viewable, _added_subtrees
 from .widgets import (
     ArrayInput, Button, Checkbox, ColorPicker, DatePicker, DateRangeSlider,
     DatetimeInput, DatetimeRangeSlider, DiscreteSlider, FileInput,
@@ -67,6 +67,8 @@ if t.TYPE_CHECKING:
     from bokeh.model import Model
     from matplotlib.pyplot import Figure
     from pyviz_comms import Comm
+
+    from .theme.base import Design
 
 
 def SingleFileSelector(pobj: param.Parameter) -> type[Widget]:
@@ -216,6 +218,7 @@ class Param(Pane):
         param.DateRange:         DatetimeRangeSlider,
         param.CalendarDateRange: DateRangeSlider,
         param.DataFrame:         Tabulator,
+        param.DataFrameLike:     Tabulator,
         param.Dict:              LiteralInputTyped,
         param.FileSelector:      SingleFileSelector,
         param.Filename:          TextInput,
@@ -235,7 +238,7 @@ class Param(Pane):
     input_widgets: t.ClassVar[dict[t.Any, type[WidgetBase] | Callable[[param.Parameter], type[WidgetBase]]]]  = {
         float: FloatInput,
         int: IntInput,
-        "literal": LiteralInput,
+        "literal": LiteralInputTyped,
     }
 
     if hasattr(param, 'Event'):
@@ -396,7 +399,7 @@ class Param(Pane):
                 elif change.new:
                     kwargs = {k: v for k, v in self.param.values().items()
                               if k not in ['name', 'object', 'parameters']}
-                    pane = Param(parameterized, name=parameterized.name,
+                    pane = type(self)(parameterized, name=parameterized.name,
                                  **kwargs)
                     if isinstance(self._expand_layout, Tabs):
                         title = self.object.param[parameter].label
@@ -417,7 +420,7 @@ class Param(Pane):
                     parameterized = change.new
                     kwargs = {k: v for k, v in self.param.values().items()
                               if k not in ['name', 'object', 'parameters']}
-                    pane = Param(parameterized, name=parameterized.name,
+                    pane = type(self)(parameterized, name=parameterized.name,
                                  **kwargs)
                     layout[layout.objects.index(existing[0])] = pane
                 else:
@@ -478,7 +481,7 @@ class Param(Pane):
         if value is not None or allow_None:
             kw['value'] = value
 
-        if hasattr(p_obj, 'get_range'):
+        if hasattr(p_obj, 'get_range') and 'options' in widget_class.param:
             options = p_obj.get_range()
             # This applies to widgets whose `options` Parameter is a List type,
             # such as AutoCompleteInput.
@@ -501,12 +504,14 @@ class Param(Pane):
                 end -= 1
             if end is not None:
                 kw['end'] = end
-            if (('start' not in kw or 'end' not in kw) and
+            if (('start' not in kw or 'end' not in kw or
+                 (isinstance(p_obj, param.Number) and value is None)) and
                 not isinstance(p_obj, (param.Date, param.CalendarDate))):
                 # Do not change widget class if mapping was overridden
                 if not widget_class_overridden:
                     from .theme.base import resolve_component, resolve_widget
-                    designed = resolve_widget(p_obj)
+                    design = self_or_cls._widget_design()
+                    designed = resolve_widget(p_obj, design)
                     if isinstance(p_obj, param.Number):
                         if designed is None:
                             widget_class = self_or_cls.input_widgets[int if is_int else float]
@@ -514,7 +519,11 @@ class Param(Pane):
                         widget_class = self_or_cls.input_widgets['literal']
                     if isinstance(widget_class, FunctionType):
                         widget_class = widget_class(p_obj)
-                    widget_class = resolve_component(t.cast('type', widget_class))
+                    widget_class = resolve_component(t.cast('type', widget_class), design)
+            if (value is None and isinstance(widget_class, type)
+                and issubclass(widget_class, DateRangeSlider)
+                and start is not None and end is not None):
+                kw.pop('value', None)
             if hasattr(widget_class, 'step') and getattr(p_obj, 'step', None):
                 kw['step'] = p_obj.step
             pbounds = getattr(p_obj, 'bounds', None)
@@ -529,6 +538,7 @@ class Param(Pane):
         # Update kwargs
         onkeyup = kw_widget.pop('onkeyup', False)
         throttled = kw_widget.pop('throttled', False)
+        expand_button = kw_widget.pop('expand_button', self_or_cls.expand_button)
         if 'name' in kw_widget and 'label' not in kw_widget:
             kw_widget['label'] = kw_widget.pop('name')
         kw.update(kw_widget)
@@ -553,7 +563,7 @@ class Param(Pane):
             watchers, updating = [], []
             widgets = {p_name: widget}
 
-        def link_widget(change):
+        def link_widget(change, only_reset=False):
             p_key = p_name if config.nthreads is None else (threading.get_ident(), p_name)
             if p_key in updating:
                 return
@@ -563,14 +573,16 @@ class Param(Pane):
                 istart, iend = getattr(p_obj, 'inclusive_bounds', (True, True))
                 bounds = p_obj.get_soft_bounds()
                 if (not istart and new == bounds[0]) or (not iend and new == bounds[1]):
-                    new = change.old
+                    new = getattr(parameterized, p_name)
                     reset = True
             elif isinstance(p_obj, param.Range):
                 istart, iend = getattr(p_obj, 'inclusive_bounds', (True, True))
                 bounds = p_obj.get_soft_bounds()
                 if (not istart and new[0] == bounds[0]) or (not iend and new[1] == bounds[1]):
-                    new = change.old
+                    new = getattr(parameterized, p_name)
                     reset = True
+            if only_reset and not reset:
+                return
             try:
                 updating.append(p_key)
                 if isinstance(widget, ReactiveData) and getattr(parameterized, p_name) is new:
@@ -602,10 +614,13 @@ class Param(Pane):
         elif onkeyup and hasattr(widget, 'value_input'):
             watcher = widget.param.watch(link_widget, 'value_input')
         elif throttled and hasattr(widget, 'value_throttled'):
+            watchers.append(widget.param.watch(lambda change: link_widget(change, only_reset=True), 'value'))
             watcher = widget.param.watch(link_widget, 'value_throttled')
         else:
             watcher = widget.param.watch(link_widget, 'value')
         watchers.append(watcher)
+
+        hidden_by_precedence: list[bool] = []
 
         def link(change, watchers=[watcher]):
             updates = {}
@@ -623,12 +638,18 @@ class Param(Pane):
             elif change.what == 'precedence':
                 if change.new is change.old or not is_instance:
                     return
-                elif change.new is None:
-                    self_or_cls._rerender()
-                elif (change.new < self_or_cls.display_threshold and
-                      widget in self_or_cls._widget_box.objects):
-                    self_or_cls._widget_box.remove(widget)
-                elif change.new >= self_or_cls.display_threshold:
+                elif (change.new is not None and
+                      change.new < self_or_cls.display_threshold):
+                    # The widget may be unpacked from the pane's layout
+                    if widget.visible:
+                        hidden_by_precedence[:] = [True]
+                        widget.visible = False
+                    if widget in self_or_cls._widget_box.objects:
+                        self_or_cls._widget_box.remove(widget)
+                else:
+                    if hidden_by_precedence:
+                        hidden_by_precedence.clear()
+                        widget.visible = not (self_or_cls.hide_constant and p_obj.constant)
                     self_or_cls._rerender()
                 return
             elif change.what == 'objects':
@@ -667,11 +688,11 @@ class Param(Pane):
             elif throttled and hasattr(widget, 'value_throttled'):
                 updates['value_throttled'] = change.new
                 updates['value'] = change.new
-            elif isinstance(widget, Row) and len(widget) == 2:
-                updates['value'] = change.new
-                widget = widget[0]
             else:
                 updates['value'] = change.new
+
+            if isinstance(widget, Row) and len(widget) == 2:
+                widget = widget[0]
 
             # Ensure we only de-duplicate value events since only
             # the widget value can be controlled from the frontend
@@ -708,7 +729,7 @@ class Param(Pane):
         if isinstance(options, dict):
             options = options.values()
         if ((is_parameterized(value) or any(is_parameterized(o) for o in options))
-            and (self_or_cls.expand_button or (self_or_cls.expand_button is None and not self_or_cls.expand))):
+            and (expand_button or (expand_button is None and not self_or_cls.expand))):
             toggle = Toggle(
                 align='end',
                 color='primary',
@@ -815,9 +836,18 @@ class Param(Pane):
         return False
 
     @classmethod
+    def _widget_design(cls) -> type[Design] | None:
+        """
+        The design the generated widgets are resolved against, which
+        defaults to the active design.
+        """
+        return config.design
+
+    @classmethod
     def widget_type(cls, pobj):
         from .theme.base import resolve_component, resolve_widget
-        designed = resolve_widget(pobj)
+        design = cls._widget_design()
+        designed = resolve_widget(pobj, design)
         if designed is not None:
             return designed
         ptype = type(pobj)
@@ -827,7 +857,7 @@ class Param(Pane):
             wtype = cls.mapping[wt]
             if isinstance(wtype, types.FunctionType):
                 wtype = wtype(pobj)
-            return resolve_component(t.cast('type', wtype))
+            return resolve_component(t.cast('type', wtype), design)
 
     def get_root(
         self, doc: Document | None = None, comm: Comm | None = None,
@@ -894,6 +924,8 @@ class ParamRef(ReplacementPane):
             self._validate_object()
             if not self.defer_load:
                 self._replace_pane()
+        # Deferred, lazy and async objects show the placeholder until resolved
+        self._init_placeholder()
 
     @classmethod
     def applies(cls, object: t.Any) -> float | bool | None:
@@ -946,8 +978,9 @@ class ParamRef(ReplacementPane):
             if not curdoc or (has_context and curdoc.session_context):
                 raise e
         finally:
-            self._async_task = None
-            self._inner_layout.loading = False
+            if self._async_task is task:
+                self._async_task = None
+                self._inner_layout.loading = False
 
     def _replace_pane(self, *args, force=False):
         deferred = self.defer_load and not state.loaded
@@ -956,6 +989,7 @@ class ParamRef(ReplacementPane):
         self._evaled |= force or not (self.lazy or deferred)
         if not self._evaled:
             return
+        scheduled = False
         try:
             if self.object is None:
                 new_object = Spacer()
@@ -974,11 +1008,14 @@ class ParamRef(ReplacementPane):
                 new_object = to_async_gen(new_object)
             if inspect.isawaitable(new_object) or isinstance(new_object, types.AsyncGeneratorType):
                 param.parameterized.async_executor(partial(self._eval_async, new_object))
+                scheduled = True
                 return
             else:
                 self._update_inner(new_object)
         finally:
-            self._inner_layout.loading = False
+            # _eval_async clears the loading state once the awaitable completes
+            if not scheduled:
+                self._inner_layout.loading = False
 
     def _update_pane(self, *events):
         callbacks = []
@@ -1055,6 +1092,13 @@ class ParamMethod(ParamRef):
     """
 
     priority: t.ClassVar[float | bool | None] = 0.5
+
+    # Lets link_param_method skip walking the model tree in apps without ParamMethod panes
+    _instantiated: t.ClassVar[bool] = False
+
+    def __init__(self, object=None, **params):
+        ParamMethod._instantiated = True
+        super().__init__(object, **params)
 
     @param.depends('object', watch=True)
     def _validate_object(self):
@@ -1412,14 +1456,32 @@ class JSONInit(param.Parameterized):
                 warnobj.warning(str(e))
 
 
-def link_param_method(root_view, root_model):
+def _is_loading_method(obj):
+    return isinstance(obj, ParamMethod) and obj.loading_indicator
+
+
+def _is_param_widget(obj):
+    return isinstance(obj, Widget) and getattr(obj, '_param_pane', None) is not None
+
+
+def link_param_method(root_view, root_model, changed=None, old_models=None):
     """
     This preprocessor jslinks ParamMethod loading parameters to any
     widgets generated from those parameters ensuring that the loading
     indicator is enabled client side.
     """
-    methods = root_view.select(lambda p: isinstance(p, ParamMethod) and p.loading_indicator)
-    widgets = root_view.select(lambda w: isinstance(w, Widget) and getattr(w, '_param_pane', None) is not None)
+    if not ParamMethod._instantiated:
+        return
+    subtrees = _added_subtrees(root_view, changed, root_model.ref['id'], old_models)
+    # A new widget or method may pair with one anywhere else in the tree,
+    # so the full pass only runs when either was added.
+    if subtrees != [root_view] and not any(
+        obj.select(lambda o: _is_loading_method(o) or _is_param_widget(o))
+        for obj in subtrees
+    ):
+        return
+    methods = root_view.select(_is_loading_method)
+    widgets = root_view.select(_is_param_widget)
 
     for widget in widgets:
         for method in methods:

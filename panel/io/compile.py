@@ -93,6 +93,9 @@ def npm_install(verbose, out):
 def esbuild(components, file_loaders, minify, verbose, out):
     esbuild_cmd = check_cli_tool("esbuild")
     extra_args = []
+    externals = dict.fromkeys(e for c in components for e in c._esm_externals)
+    for external in externals:
+        extra_args.append(f'--external:{external}*' if external.endswith('/') else f'--external:{external}')
     if verbose:
         extra_args.append('--log-level=debug')
     if any(issubclass(c, ReactComponent) for c in components):
@@ -144,7 +147,7 @@ def find_module_bundles(module_spec: str) -> dict[pathlib.Path, list[type[Reacti
     except ValueError:
         cls_error = f' and that class(es) {cls!r} are defined therein' if cls else ''
         raise RuntimeError(  # noqa
-            f'Could not find any ESM components to compile, ensure '
+            f'Could not find any ESM components to compile. Ensure '
             f'you provided the right module{cls_error}.'
         )
     if module in sys.modules:
@@ -288,7 +291,9 @@ def replace_imports(esm_code: str, replacements: dict[str, str]) -> str:
     return modified_code
 
 
-def packages_from_importmap(esm_code: str, imports: dict[str, str]) -> tuple[str, dict[str, str]]:
+def packages_from_importmap(
+    esm_code: str, imports: dict[str, str], externals: list[str] | None = None
+) -> tuple[str, dict[str, str]]:
     """
     Extracts package version definitions from an import map.
 
@@ -298,6 +303,8 @@ def packages_from_importmap(esm_code: str, imports: dict[str, str]) -> tuple[str
         The ESM code to replace import names in.
     imports : dict[str, str]
         A dictionary representing the import map, where keys are package names and values are URLs.
+    externals: list[str] | None
+        Import map keys that are left to the import map rather than installed.
 
     Returns
     -------
@@ -306,6 +313,8 @@ def packages_from_importmap(esm_code: str, imports: dict[str, str]) -> tuple[str
     """
     dependencies, replacements = {}, {}
     for key, url in imports.items():
+        if externals and key in externals:
+            continue
         match = _ESM_URL_RE.search(url)
         if not match:
             raise RuntimeError(
@@ -339,7 +348,9 @@ def extract_dependencies(component: type[ReactiveESM]) -> tuple[str, dict[str, t
     """
     importmap = component._process_importmap()
     esm = component._render_esm(compiled='compiling')
-    esm, dependencies = packages_from_importmap(esm, importmap.get('imports', {}))
+    esm, dependencies = packages_from_importmap(
+        esm, importmap.get('imports', {}), component._esm_externals
+    )
     esm, packages = packages_from_code(esm)
     dependencies.update(packages)
     return esm, dependencies
@@ -397,7 +408,7 @@ def generate_project(
     project_config: dict[str, t.Any] | None = None
 ):
     """
-    Converts a set of ESM components into a Javascript project with
+    Converts a set of ESM components into a JavaScript project with
     an index.js, package.json and a T|JS(X) per component.
     """
     path = pathlib.Path(path)
@@ -425,7 +436,7 @@ def generate_project(
         else:
             index += f'import * as {name} from "./{imprt}"\n'
 
-        with open(path / f'{imprt}.{ext}', 'w') as component_file:
+        with open(path / f'{imprt}.{ext}', 'w', encoding='utf-8') as component_file:
             component_file.write(code)
         # TODO: Improve merging of dependencies
         dependencies.update(component_deps)
@@ -438,19 +449,19 @@ def generate_project(
             code = shared_module.read_text(encoding='utf-8')
         else:
             code = shared_module
-        with open(path / f'{name}.js', 'w') as shared_file:
+        with open(path / f'{name}.js', 'w', encoding='utf-8') as shared_file:
             shared_file.write(code)
 
     # Create package.json and write to temp directory
     package_json = {"dependencies": dependencies}
     if project_config:
         package_json.update(project_config)
-    with open(path / 'package.json', 'w') as package_json_file:
+    with open(path / 'package.json', 'w', encoding='utf-8') as package_json_file:
         json.dump(package_json, package_json_file, indent=2)
 
     # Generate index file from component imports, exports and export specs
     index_js = generate_index(index, component_names, export_spec)
-    with open(path / 'index.js', 'w') as index_js_file:
+    with open(path / 'index.js', 'w', encoding='utf-8') as index_js_file:
         index_js_file.write(index_js)
 
 
@@ -465,7 +476,7 @@ def compile_components(
 ) -> int | str | None:
     """
     Compiles a list of ReactiveESM components into a single JavaScript bundle
-    including their Javascript dependencies.
+    including their JavaScript dependencies.
 
     Parameters
     ----------
@@ -476,13 +487,13 @@ def compile_components(
         temporary directory will be used.
     outfile : str | os.PathLike, optional
         The path to the output file where the compiled bundle will be saved.
-        If None the compiled output will be returned.
+        If None, the compiled output will be returned.
     skip_npm: bool
         Whether to skip npm install (assumes build_dir is set)
     minify : bool, optional
         If True, minifies the compiled JavaScript bundle.
     file_loaders: list[str]
-        List of file types (e.g. woff2 or svg) loaders to carry along
+        List of file types (e.g. woff2 or svg) of loaders to carry along
     verbose : bool, optional
         If True, prints detailed logs during the compilation process.
 
@@ -499,7 +510,7 @@ def compile_components(
         raise RuntimeError(
             'Could not find `npm` or it generated an error. Ensure it is '
             'installed and can be run with `npm --version`. You can get it '
-            'with conda or you favorite package manager or nodejs manager.'
+            'with conda or your favorite package manager or nodejs manager.'
         )
     if not check_cli_tool('esbuild'):
         raise RuntimeError(

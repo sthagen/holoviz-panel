@@ -67,12 +67,6 @@ def _eval_panel(
 
     doc.on_event('document_ready', partial(state._schedule_on_load, doc))
 
-    # Set up instrumentation for logging sessions
-    logger.info(LOG_SESSION_LAUNCHING, id(doc))
-    def _log_session_destroyed(session_context):
-        logger.info(LOG_SESSION_DESTROYED, id(doc))
-    doc.on_session_destroyed(_log_session_destroyed)
-
     with set_curdoc(doc):
         if isinstance(panel, (FunctionType, MethodType)):
             panel = panel()
@@ -196,22 +190,23 @@ class Application(BkApplication):
         app_path = getattr(request, 'app_path', None)
         if app_path:
             request_data['app_path'] = app_path
-        user = request.cookies.get('user')
-        if user and config.cookie_secret:
+        user_cookie = request.cookies.get('user')
+        if user_cookie and config.cookie_secret and state._oauth_user_overrides:
             from tornado.web import decode_signed_value
+
+            from ..auth import _encode_user_data
             try:
-                decoded = decode_signed_value(config.cookie_secret, 'user', user.value)
-                if decoded:
-                    user = decoded.decode('utf-8')
-                else:
-                    user = user.value
+                raw_user = decode_signed_value(
+                    config.cookie_secret, 'user', user_cookie.value,
+                    max_age_days=config.oauth_expiry
+                )
             except Exception:
-                user = user.value
-            if user in state._oauth_user_overrides:
-                user_data = json.dumps(state._oauth_user_overrides[user])
-                if state.encryption:
-                    user_data = state.encryption.encrypt(user_data.encode('utf-8'))
-                request_data['user_data'] = user_data
+                raw_user = None
+            if raw_user:
+                user = raw_user.decode('utf-8')
+                user_data = _encode_user_data(user, state._oauth_user_overrides.get(user, {}))
+                if user_data:
+                    request_data['oauth_user_data'] = user_data
         return request_data
 
     def process_request(self, request) -> dict[str, t.Any]:
@@ -353,13 +348,14 @@ def build_applications(
             apps[slug] = Application(handler, admin=admin)
 
     if admin:
-        if '/admin' in apps:
+        admin_path = config._admin_path
+        if admin_path in apps:
             raise ValueError(
                 'Cannot enable admin panel because another app is being served '
-                'on the /admin endpoint'
+                f'on the {admin_path} endpoint'
             )
         from .admin import admin_panel
         admin_handler = FunctionHandler(admin_panel)
-        apps['/admin'] = mark_admin_application(Application(admin_handler))
+        apps[admin_path] = mark_admin_application(Application(admin_handler))
 
     return apps

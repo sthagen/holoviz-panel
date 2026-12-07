@@ -12,13 +12,13 @@ import uuid
 
 import bokeh
 import js
-import pandas
 import param
 
 import pyodide # isort: split
 
 from bokeh import __version__
 from bokeh.core.serialization import Buffer, Serialized, Serializer
+from bokeh.core.types import ID
 from bokeh.document import Document
 from bokeh.document.json import PatchJson
 from bokeh.embed.elements import script_for_render_items
@@ -41,8 +41,6 @@ os.environ['BOKEH_RESOURCES'] = 'cdn'
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable
-
-    from bokeh.core.types import ID
 
     from ..template.base import TemplateBase
     from ..viewable import Viewable
@@ -101,21 +99,30 @@ def _read_file(*args, **kwargs):
         kwargs['filepath_or_buffer'] = pyodide.http.open_url(kwargs['filepath_or_buffer'])
     return args, kwargs
 
-# Patch pandas.read_csv
-_read_csv_original = pandas.read_csv
-@functools.wraps(pandas.read_csv)
-def _read_csv(*args, **kwargs):
-    args, kwargs = _read_file(*args, **kwargs)
-    return _read_csv_original(*args, **kwargs)
-pandas.read_csv = _read_csv  # type: ignore
+def _patch_pandas_readers():
+    """
+    Patches pandas.read_csv and pandas.read_json to support URLs.
+    """
+    try:
+        import pandas
+    except ImportError:
+        return
 
-# Patch pandas.read_json
-_read_json_original = pandas.read_json
-@functools.wraps(pandas.read_json)
-def _read_json(*args, **kwargs):
-    args, kwargs = _read_file(*args, **kwargs)
-    return _read_json_original(*args, **kwargs)
-pandas.read_json = _read_json  # type: ignore
+    read_csv = pandas.read_csv
+    @functools.wraps(read_csv)
+    def _read_csv(*args, **kwargs):
+        args, kwargs = _read_file(*args, **kwargs)
+        return read_csv(*args, **kwargs)
+    pandas.read_csv = _read_csv  # type: ignore
+
+    read_json = pandas.read_json
+    @functools.wraps(read_json)
+    def _read_json(*args, **kwargs):
+        args, kwargs = _read_file(*args, **kwargs)
+        return read_json(*args, **kwargs)
+    pandas.read_json = _read_json  # type: ignore
+
+_patch_pandas_readers()
 
 _tasks: set = set()
 
@@ -261,15 +268,16 @@ _dict_converter = pyodide.code.run_js("""
 _current_buffers: list = []
 _patching = False
 
+def _register_buffer(data: bytes) -> dict[str, str]:
+    uid = ID(uuid.uuid4().hex)
+    _current_buffers.append(Buffer(id=uid, data=data))
+    return {'id': uid}
+
 def _bytes_converter(value, converter, other):
     if not hasattr(value, 'buffer'):
         return value
     value = dict(value.object_entries())
-    uid = uuid.uuid4().hex
-    _current_buffers.append(
-        Buffer(id=uid, data=value['buffer'].to_bytes())
-    )
-    return {'id': uid}
+    return _register_buffer(value['buffer'].to_bytes())
 
 def to_py(obj):
     """Convert JS value to Python, replacing any jsnull (even nested) with None."""
@@ -288,6 +296,17 @@ def to_py(obj):
             return seen[oid]
 
         if isinstance(x, dict):
+            data = x.get('data')
+            if (
+                x.get('type') == 'bytes' and isinstance(data, dict)
+                and isinstance(data.get('buffer'), memoryview)
+            ):
+                # postMessage strips the Buffer class from patches sent to a
+                # worker, so _bytes_converter never sees it; only a plain
+                # {buffer: ArrayBuffer} object arrives.
+                out = {**x, 'data': _register_buffer(data['buffer'].tobytes())}
+                seen[oid] = out
+                return out
             out = {}
             seen[oid] = out
             for k, v in x.items():

@@ -9,11 +9,14 @@ import urllib.parse as urlparse
 
 import param
 
+from .._param import Margin
 from ..models.location import Location as _BkLocation
 from ..reactive import Syncable
-from ..util import edit_readonly, parse_query
+from ..util import edit_readonly, isIn as is_in, parse_query
 from .cache import is_equal
 from .document import create_doc_if_none_exists
+from .proxy import normalize_root_path
+from .resources import LOCAL_DIST
 from .state import state
 
 if t.TYPE_CHECKING:
@@ -68,6 +71,23 @@ def _get_location_params(protocol: str|None, host: str| None, uri: str| None)->d
             params['hash'] = f'#{fragment}'
     params['href'] = href
     return params
+
+# Some Parameter types deserialize a string as a path and load the file
+# (e.g. param.DataFrame reads .csv or .pkl files), so a string from the
+# URL is only deserialized by implementations known to parse it inline.
+_STR_DESERIALIZERS = {
+    param.Parameter.deserialize.__func__,
+    param.Date.deserialize.__func__,
+    param.CalendarDate.deserialize.__func__,
+    Margin.deserialize.__func__,
+}
+
+def _deserialize(parameter: param.Parameter, value: t.Any) -> t.Any:
+    deserialize = parameter.deserialize
+    if isinstance(value, str) and getattr(deserialize, '__func__', None) not in _STR_DESERIALIZERS:
+        # A None value is written to the URL as 'null'
+        return None if value == 'null' else value
+    return deserialize(value)
 
 class Location(Syncable):
     """
@@ -124,7 +144,10 @@ class Location(Syncable):
         super().__init__(**params)
         self._synced = []
         self._syncing = False
+        # The pathname and rel_path depth of the page as it was loaded
+        self._anchor: tuple[int, int] | None = None
         self.param.watch(self._update_synced, ['search'])
+        self.param.watch(self._sync_pathname, ['pathname'])
 
     def _get_model(
         self, doc: Document, root: Model | None = None,
@@ -136,28 +159,54 @@ class Location(Syncable):
         self._link_props(model, self._linked_properties, doc, root, comm)
         return model
 
-    @param.depends("pathname", watch=True)
-    def _sync_pathname(self):
+    @staticmethod
+    def _pathname_depth(pathname: str) -> int:
+        """
+        The number of directories a page relative url has to climb from
+        the pathname to reach the root it is served under.
+        """
+        return max(pathname.count('/') - 1, 0)
+
+    def _sync_pathname(self, event: param.parameterized.Event):
         """
         When in a server context and the pathname is overridden dynamically
         we need to keep the state.rel_path and the Document dist_url template
         variable in sync to ensure that resources are resolved relative to the new URL.
         Additionally we clear the stylesheets cache which holds now outdated URLs.
         """
-        session_context = state.curdoc.session_context
-        if not (state._servers and session_context and session_context.server_context):
+        doc = state.curdoc
+        if doc is None or not (doc.session_context and doc.session_context.server_context):
             return
-        for server, _, _ in state._servers.values():
-            server_port = server.port if hasattr(server, 'port') else server.config.port
-            if self.port == str(server_port):
-                break
-        else:
+        # Only a page relative path, as set up for a server session, can
+        # follow the pathname, not e.g. the absolute url of an autoload script.
+        rel_parts = [part for part in (state.rel_path or '').split('/') if part]
+        if any(part != '..' for part in rel_parts):
             return
-        prefix = getattr(server, 'prefix', '')
-        state.rel_path = rel_path = '/'.join(['..'] * self.pathname.replace(prefix, '').strip('/').count('/'))
-        if 'static/extensions/panel/' in state.curdoc._template_variables.get('dist_url', ''):
-            state.curdoc._template_variables['dist_url'] =  f"{rel_path}/static/extensions/panel/"
-        state._stylesheets.pop(state.curdoc, None)
+        # The initial pathname, whether taken from the request or reported
+        # by the frontend once it has rendered (e.g. including the prefix
+        # of a proxy the server never sees), is the page rel_path was
+        # computed for, not a navigation. Depths are taken relative to it,
+        # so they do not depend on the prefix the app is served under.
+        if 'pathname' in self._param__private.syncing:
+            rel_depth = len(rel_parts) if self._anchor is None else self._anchor[1]
+            self._anchor = (self._pathname_depth(event.new), rel_depth)
+            return
+        elif not event.old:
+            return
+        if self._anchor is None:
+            # Until the frontend reports it, the pathname is the one the
+            # server received, which lacks the root path of a proxy.
+            old = event.old
+            root = normalize_root_path(state._base_url)
+            if root and old != root and not old.startswith(f'{root}/'):
+                old = f'{root}{old}'
+            self._anchor = (self._pathname_depth(old), len(rel_parts))
+        anchor_depth, anchor_rel_depth = self._anchor
+        depth = anchor_rel_depth + self._pathname_depth(event.new) - anchor_depth
+        state.rel_path = rel_path = '/'.join(['..'] * max(depth, 0))
+        if 'static/extensions/panel/' in doc._template_variables.get('dist_url', ''):
+            doc._template_variables['dist_url'] = f"{rel_path}/{LOCAL_DIST}" if rel_path else LOCAL_DIST
+        state._stylesheets.pop(doc, None)
 
     def get_root(
         self, doc: Document | None = None, comm: Comm | None = None,
@@ -205,8 +254,16 @@ class Location(Syncable):
                     # parse_query converts numeric, boolean and JSON-like
                     # strings, but a String parameter takes the raw value
                     v = raw_params[k]
+                elif pname == 'value' and k in raw_params:
+                    # Selectors hold their options as given, so an option
+                    # such as '02' must not be coerced to the int 2
+                    try:
+                        if is_in(raw_params[k], list(p.values)):
+                            v = raw_params[k]
+                    except Exception:
+                        pass
                 try:
-                    v = p.param[pname].deserialize(v)
+                    v = _deserialize(p.param[pname], v)
                 except Exception:
                     pass
                 try:
@@ -254,7 +311,9 @@ class Location(Syncable):
         return parse_query(self.search)
 
     def update_query(self, **kwargs: Mapping[str, t.Any]) -> None:
-        query = self.query_params
+        # query_params holds parsed values, encoding those again would
+        # rewrite parameters this call does not touch (e.g. 02134 -> 2134)
+        query: dict[str, t.Any] = dict(urlparse.parse_qsl(self.search[1:]))
         query.update(kwargs)
         self.search = '?' + urlparse.urlencode(query)
 
@@ -281,9 +340,20 @@ class Location(Syncable):
           fails. The callback is passed a dictionary of parameter
           values, which could not be applied.
         """
+        explicit = bool(parameters)
         parameters = parameters or [p for p in parameterized.param if p != 'name']
         if not isinstance(parameters, dict):
             parameters = dict(zip(parameters, parameters))
+        if explicit:
+            constant = [
+                p for p in parameters
+                if p in parameterized.param and parameterized.param[p].constant
+            ]
+            if constant:
+                raise ValueError(
+                    f"Cannot sync constant parameter(s) {constant} of "
+                    f"{type(parameterized).__name__} with the URL."
+                )
         watcher = parameterized.param.watch(self._update_query, list(parameters))
         self._synced.append((parameterized, parameters, watcher, on_error))
         self._update_synced()
@@ -334,5 +404,8 @@ class Location(Syncable):
                 new_watcher = parameterized.param.watch(watcher.fn, list(new_params))
                 synced.append((p, new_params, new_watcher, on_error))
         self._synced = synced
-        query = {k: v for k, v in self.query_params.items() if k not in unsynced}
+        query = {
+            k: v for k, v in urlparse.parse_qsl(self.search[1:])
+            if k not in unsynced
+        }
         self.search = '?' + urlparse.urlencode(query) if query else ''

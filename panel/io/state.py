@@ -14,7 +14,7 @@ import threading
 import time
 import typing as t
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import (
     Awaitable, Callable, Coroutine, Hashable, Iterator, Iterator as TIterator,
 )
@@ -31,7 +31,7 @@ from bokeh.document.locking import UnlockedDocumentProxy
 from bokeh.io import curdoc as _curdoc
 from pyviz_comms import CommManager as _CommManager
 
-from ..util import decode_token, edit_readonly, parse_timedelta
+from ..util import decode_token, parse_timedelta
 from ..util.warnings import deprecated
 from .logging import LOG_SESSION_RENDERED, LOG_USER_MSG
 
@@ -94,6 +94,17 @@ class _Undefined: pass
 _tasks: set[asyncio.Task] = set()
 
 
+def _run_without_document_lock(fn, /, *args, **kwargs):
+    # Workers may inherit the submitter's context when they are spawned
+    # (sys.flags.thread_inherit_context), which must not make them count
+    # as holding the document lock.
+    token = _state._document_lock.set(None)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _state._document_lock.reset(token)
+
+
 class _SharedThreadPoolExecutor(ThreadPoolExecutor):
     """
     Thread pool used both by Panel's ``state.execute(schedule='thread')`` and,
@@ -105,6 +116,9 @@ class _SharedThreadPoolExecutor(ThreadPoolExecutor):
     explicitly via ``config._set_thread_pool`` / ``state.reset`` by passing
     ``_shared=False``.
     """
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(_run_without_document_lock, fn, *args, **kwargs)
 
     def shutdown(self, wait=True, *, cancel_futures=False, _shared=True):
         if _shared:
@@ -137,13 +151,11 @@ class _state(param.Parameterized):
        Tracks information and statistics about user sessions.""")
 
     webdriver: t.Any = param.Parameter(default=None, doc="""
-      Selenium webdriver used to export bokeh models to pngs.""")
+      Browser used to export bokeh models to pngs: a Selenium WebDriver,
+      or a Playwright Browser or BrowserContext.""")
 
     _base_url = param.String(default='/', readonly=True, doc="""
        Base URL for all server paths.""")
-
-    _busy_counter = param.List(default=[], item_type=tuple, doc="""
-       Active callbacks currently being processed as (event_id, started_at).""")
 
     _memoize_cache = param.Dict(default={}, doc="""
        A dictionary used by the cache decorator.""")
@@ -155,6 +167,12 @@ class _state(param.Parameterized):
 
     # Holds temporary curdoc overrides per thread
     _curdoc: ContextVar[Document | None] = ContextVar('curdoc', default=None)
+
+    # A token identifying the document lock acquisition the current
+    # context runs under, matched against the token of the acquisition
+    # each session is currently held by
+    _document_lock: ContextVar[object | None] = ContextVar('document_lock', default=None)
+    _document_lock_owners: t.ClassVar[WeakKeyDictionary[ServerSession, object]] = WeakKeyDictionary()
 
     # Whether to hold comm events
     _hold: bool = False
@@ -243,6 +261,10 @@ class _state(param.Parameterized):
     # inline resources, keyed by the url they replace.
     _inline_stylesheets: t.ClassVar[WeakKeyDictionary[Document, dict[str, InlineStyleSheet]]] = WeakKeyDictionary()
 
+    # Loading indicator CSS shared by all models on a Document, keyed by
+    # the CSS text, so it is serialized once instead of inline per model.
+    _loading_stylesheets: t.ClassVar[WeakKeyDictionary[Document, dict[str, InlineStyleSheet]]] = WeakKeyDictionary()
+
     # Loaded extensions
     _extensions_: t.ClassVar[WeakKeyDictionary[Document, list[str]]] = WeakKeyDictionary()
 
@@ -260,7 +282,8 @@ class _state(param.Parameterized):
 
     # Override user info
     _oauth_user_overrides: t.ClassVar[dict[str, dict[str, t.Any]]] = {}
-    _active_users: t.ClassVar[Counter[str]] = Counter()
+    # The IDs of the live sessions of each authenticated user
+    _active_users: t.ClassVar[dict[str, set[str]]] = {}
 
     # Paths
     _rel_paths: t.ClassVar[WeakKeyDictionary[Document, str]] = WeakKeyDictionary()
@@ -269,8 +292,14 @@ class _state(param.Parameterized):
     # Watchers
     _watch_events: t.ClassVar[list[asyncio.Event]] = []
     _busy_cleanup_scheduled: t.ClassVar[PeriodicCallback | None] = None
-    # Reentrant since the _busy_counter watcher prunes the counter again
+    # Callbacks currently being processed as event_id -> started_at
+    _busy_counter: t.ClassVar[dict[str, float]] = {}
+    # Reentrant since the busy watcher may process events that touch the counter
     _busy_lock: t.ClassVar[threading.RLock] = threading.RLock()
+    # Held across read, assignment and watcher notification so concurrent
+    # session events neither lose updates nor notify out of order; reentrant
+    # since watchers run synchronously and may update session_info again
+    _session_info_lock: t.ClassVar[threading.RLock] = threading.RLock()
 
     # Types
     _notification_type: t.ClassVar[type[NotificationAreaBase] | None] = None
@@ -335,15 +364,39 @@ class _state(param.Parameterized):
         Whether the calling thread is executing inside a locked Bokeh
         session callback even though it is not the server event loop
         thread itself. Bokeh dispatches such callbacks (e.g.
-        next-tick callbacks) via `loop.run_in_executor`, so the callback
+        next-tick callbacks) via `asyncio.to_thread`, so the callback
         body runs on a worker thread while the session's document lock
         is held for the duration. Mutating Bokeh models is safe in that
         case since no other code can be touching them concurrently, but
         raw socket writes are NOT (see `_on_loop_thread`).
+
+        Only the context the lock was acquired for counts. Another
+        callback holding the lock does not make writes from this
+        thread safe, so ownership is tracked by `_own_document_lock`.
         """
         session = getattr(getattr(self.curdoc, 'session_context', None), 'session', None)
-        session_lock = getattr(session, '_lock', None)
-        return bool(session_lock is not None and session_lock.locked())
+        owner = self._document_lock.get()
+        return owner is not None and session is not None and self._document_lock_owners.get(session) is owner
+
+    @contextmanager
+    def _own_document_lock(self, session: ServerSession) -> Iterator[None]:
+        """
+        Marks the current context as running under the session's
+        document lock. Must only be entered while the lock is held.
+        """
+        owner = object()
+        previous = self._document_lock_owners.get(session)
+        self._document_lock_owners[session] = owner
+        token = self._document_lock.set(owner)
+        try:
+            yield
+        finally:
+            self._document_lock.reset(token)
+            if self._document_lock_owners.get(session) is owner:
+                if previous is None:
+                    del self._document_lock_owners[session]
+                else:
+                    self._document_lock_owners[session] = previous
 
     def _install_thread_pool(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """
@@ -429,38 +482,53 @@ class _state(param.Parameterized):
              or self._connected.get(doc))
         )
 
-    @param.depends('_busy_counter', watch=True)
-    def _update_busy_counter(self):
-        self._cleanup_busy_counter()
-        with edit_readonly(self):
-            self.busy = bool(self._busy_counter)
+    def _set_busy(self, busy: bool) -> None:
+        # Flipping readonly on this one parameter is far cheaper than
+        # edit_readonly(self), which toggles every parameter on state.
+        pobj = self.param.busy
+        pobj.readonly = pobj.constant = False
+        try:
+            self.busy = busy
+        finally:
+            pobj.readonly = pobj.constant = True
 
     def _add_busy_event(self, event_id: str) -> None:
         # Busy events are added and removed from any thread, so without the
         # lock a concurrent update could resurrect an event that was removed
         # and leave state.busy stuck until the event expires.
         with self._busy_lock:
-            self._cleanup_busy_counter()
-            with edit_readonly(self):
-                self._busy_counter = [*self._busy_counter, (event_id, time.monotonic())]
-        self._schedule_busy_cleanup()
+            self._busy_counter[event_id] = time.monotonic()
+            if not self.busy:
+                self._set_busy(True)
+            self._schedule_busy_cleanup()
 
     def _remove_busy_event(self, event_id: str) -> None:
         self._cleanup_busy_counter(event_id)
 
     def _cleanup_busy_counter(self, event_id: str | None = None, timeout: float = 30.0) -> None:
         with self._busy_lock:
-            now = time.monotonic()
-            with edit_readonly(self):
-                self._busy_counter = [
-                    (eid, started_at)
-                    for eid, started_at in self._busy_counter
-                    if now - started_at <= timeout and eid != event_id
-                ]
+            counter = self._busy_counter
+            if event_id is not None:
+                counter.pop(event_id, None)
+            if counter:
+                expired = time.monotonic() - timeout
+                for eid, started_at in list(counter.items()):
+                    if started_at < expired:
+                        del counter[eid]
+            busy = bool(counter)
+            if busy is not self.busy:
+                self._set_busy(busy)
 
     def _schedule_busy_cleanup(self) -> None:
         if _state._busy_cleanup_scheduled:
             return
+        if self._on_loop_thread:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                # PeriodicCallback.start() would silently never run without a
+                # running loop, so leave it unscheduled and retry on the next event.
+                return
         from .callbacks import PeriodicCallback
         _state._busy_cleanup_scheduled = PeriodicCallback(
             background=True,
@@ -480,25 +548,38 @@ class _state(param.Parameterized):
             return
         from .server import logger
         session_id = self.curdoc.session_context.id
-        session_info = self.session_info['sessions'].get(session_id, {})
-        if session_info.get('rendered') is not None:
-            return
-        logger.info(LOG_SESSION_RENDERED, id(self.curdoc))
-        self.session_info['live'] += 1
-        session_info.update({
-            'rendered': dt.datetime.now().timestamp()
-        })
-        self.param.trigger('session_info')
+        with self._session_info_lock:
+            info = self.session_info
+            session = info['sessions'].get(session_id, {})
+            if session.get('rendered') is not None:
+                return
+            logger.info(LOG_SESSION_RENDERED, id(self.curdoc))
+            # Copy on write so watchers receive distinct old and new values;
+            # only the changed session entry is copied to keep this cheap.
+            self.session_info = {
+                **info,
+                'live': info['live'] + 1,
+                'sessions': {
+                    **info['sessions'],
+                    session_id: {**session, 'rendered': dt.datetime.now().timestamp()}
+                }
+            }
 
     def _destroy_session(self, session_context):
         session_id = session_context.id
-        sessions = self.session_info['sessions']
-        if session_id in sessions and sessions[session_id]['ended'] is None:
-            session = sessions[session_id]
-            if session['rendered'] is not None:
-                self.session_info['live'] -= 1
-            session['ended'] = dt.datetime.now().timestamp()
-            self.param.trigger('session_info')
+        with self._session_info_lock:
+            info = self.session_info
+            sessions = info['sessions']
+            if session_id in sessions and sessions[session_id]['ended'] is None:
+                session = sessions[session_id]
+                self.session_info = {
+                    **info,
+                    'live': info['live'] - (session['rendered'] is not None),
+                    'sessions': {
+                        **sessions,
+                        session_id: {**session, 'ended': dt.datetime.now().timestamp()}
+                    }
+                }
         doc = session_context._document
 
         if doc in self._periodic:
@@ -527,6 +608,9 @@ class _state(param.Parameterized):
 
         if doc in self._inline_stylesheets:
             del self._inline_stylesheets[doc]
+
+        if doc in self._loading_stylesheets:
+            del self._loading_stylesheets[doc]
 
     @property
     def _current_stack(self):
@@ -619,8 +703,16 @@ class _state(param.Parameterized):
         be scheduled on from a worker thread.
         """
         loop = self._ioloop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        deadline = loop.time() + delay
         if not isinstance(loop, asyncio.AbstractEventLoop):
-            loop.call_later(delay=delay, callback=callback)
+            if running is getattr(loop, 'asyncio_loop', None):
+                loop.call_at(deadline, callback)
+            else:
+                loop.add_callback(loop.call_at, deadline, callback)
             return
 
         def _run() -> None:
@@ -628,14 +720,10 @@ class _state(param.Parameterized):
             _tasks.add(task)
             task.add_done_callback(_tasks.discard)
 
-        try:
-            on_loop = asyncio.get_running_loop() is loop
-        except RuntimeError:
-            on_loop = False
-        if on_loop:
-            loop.call_later(delay, _run)
+        if running is loop:
+            loop.call_at(deadline, _run)
         else:
-            loop.call_soon_threadsafe(loop.call_later, delay, _run)
+            loop.call_soon_threadsafe(loop.call_at, deadline, _run)
 
     async def _scheduled_cb(self, name: str, threaded: bool = False) -> None:
         if name not in self._scheduled:
@@ -707,15 +795,16 @@ class _state(param.Parameterized):
     # Public Methods
     #----------------------------------------------------------------
 
-    def as_cached(self, key: str, fn: Callable[[], T], ttl: int | None = None, **kwargs) -> T:
+    def as_cached(self, key: str, fn: Callable[..., T], *args, ttl: int | None = None, **kwargs) -> T:
         """
         Caches the return value of a function globally across user sessions, memoizing on the given
-        key and supplied keyword arguments.
+        key and supplied positional and keyword arguments.
 
-        Note: Keyword arguments must be hashable.
+        Note: Positional and keyword arguments must be hashable.
 
         Pandas Example:
 
+        >>> data = pn.state.as_cached('data', pd.read_csv, 'my_file.csv')
         >>> data = pn.state.as_cached('data', pd.read_csv, filepath_or_buffer=DATA_URL)
 
         Function Example:
@@ -731,7 +820,9 @@ class _state(param.Parameterized):
           The key to cache the return value under.
         fn: (callable)
           The function or callable whose return value will be cached.
-        ttl: (int)
+        *args: tuple
+          Positional arguments to supply to the function.
+        ttl: (int, keyword-only)
           The number of seconds to keep an item in the cache, or None
           if the cache should not expire. The default is None.
         **kwargs: dict
@@ -743,7 +834,7 @@ class _state(param.Parameterized):
         Returns the value returned by the cache or the value in
         the cache.
         """
-        cache_key = (key,)+tuple((k, v) for k, v in sorted(kwargs.items()))
+        cache_key = (key, args, tuple(sorted(kwargs.items())))
         new_expiry = time.monotonic() + ttl if ttl else None
         with self._cache_locks['main']:
             if cache_key in self._cache_locks:
@@ -757,7 +848,7 @@ class _state(param.Parameterized):
                 else:
                     ret, expiry = _Undefined, None
                 if ret is _Undefined or (expiry is not None and expiry < time.monotonic()):
-                    ret, _ = self.cache[cache_key] = (fn(**kwargs), new_expiry)
+                    ret, _ = self.cache[cache_key] = (fn(*args, **kwargs), new_expiry)
         finally:
             if not lock.locked() and cache_key in self._cache_locks:
                 del self._cache_locks[cache_key]
@@ -905,7 +996,12 @@ class _state(param.Parameterized):
             future.add_done_callback(self._handle_future_exception)
         elif param.parameterized.iscoroutinefunction(callback):
             param.parameterized.async_executor(callback)
-        elif doc and doc.session_context and (schedule == True or (schedule == 'auto' and not self._unblocked(doc))):
+        elif doc and doc.session_context and schedule == True:
+            # Explicitly scheduled callbacks update models, so they are
+            # batched into one locked callback writing a single message.
+            from .document import schedule_model_update
+            schedule_model_update(doc, callback)
+        elif doc and doc.session_context and schedule == 'auto' and not self._unblocked(doc):
             doc.add_next_tick_callback(self._handle_exception_wrapper(callback, doc))
         else:
             try:
@@ -1072,9 +1168,13 @@ class _state(param.Parameterized):
         self._connected.clear()
         self._loaded.clear()
         self.cache.clear()
-        self._busy_cleanup_scheduled = None
-        with edit_readonly(self):
-            self._busy_counter = []
+        if _state._busy_cleanup_scheduled is not None:
+            _state._busy_cleanup_scheduled.stop()
+            _state._busy_cleanup_scheduled = None
+        with self._busy_lock:
+            self._busy_counter.clear()
+            if self.busy:
+                self._set_busy(False)
         self._scheduled.clear()
         if self._thread_pool is not None:
             self._thread_pool.shutdown(wait=True, _shared=False)
@@ -1085,8 +1185,10 @@ class _state(param.Parameterized):
         self._on_session_destroyed.clear()
         self._stylesheets.clear()
         self._inline_stylesheets.clear()
+        self._loading_stylesheets.clear()
         self._scheduled.clear()
         self._periodic.clear()
+        self.session_info = {'total': 0, 'live': 0, 'sessions': {}}
 
     def schedule_task(
         self,
@@ -1235,14 +1337,11 @@ class _state(param.Parameterized):
     #----------------------------------------------------------------
 
     def _decode_cookie(self, cookie_name, cookie=None):
-        from tornado.web import decode_signed_value
-
-        from ..config import config
         cookie = self.cookies.get(cookie_name)
         if cookie is None:
             return None
-        cookie = decode_signed_value(config.cookie_secret, cookie_name, cookie)
-        return self._decrypt_cookie(cookie)
+        cookie = self._decode_signed(cookie_name, cookie)
+        return None if cookie is None else self._decrypt_cookie(cookie)
 
     def _decrypt_cookie(self, cookie):
         if self.encryption is None:
@@ -1406,6 +1505,16 @@ class _state(param.Parameterized):
         from .admin import log_terminal
         return log_terminal
 
+    @staticmethod
+    def _notification_js_events() -> dict[str, dict[str, t.Any]]:
+        from panel.config import config
+        js_events = {}
+        if config.ready_notification:
+            js_events['document_ready'] = {'type': 'success', 'message': config.ready_notification, 'duration': 3000}
+        if config.disconnect_notification:
+            js_events['connection_lost'] = {'type': 'error', 'message': config.disconnect_notification}
+        return js_events
+
     @property
     def notifications(self) -> NotificationAreaBase | None:
         if self.curdoc is None:
@@ -1419,18 +1528,54 @@ class _state(param.Parameterized):
         if not (config.notifications and is_session):
             return None if is_session else self._notification
 
-        js_events = {}
-        if config.ready_notification:
-            js_events['document_ready'] = {'type': 'success', 'message': config.ready_notification, 'duration': 3000}
-        if config.disconnect_notification:
-            js_events['connection_lost'] = {'type': 'error', 'message': config.disconnect_notification}
-
-        if _state._notification_type is None:
-            from panel.io.notifications import NotificationArea
-            _state._notification_type = NotificationArea
-        notifications = _state._notification_type(js_events=js_events)
+        js_events = self._notification_js_events()
+        notifications = self._notification_area_type()(js_events=js_events)
         self._notifications[self.curdoc] = notifications
         return notifications
+
+    def _notification_area_type(self) -> type[NotificationAreaBase]:
+        """
+        The notification area type for the current session, which is the one
+        its design declares or otherwise the default.
+        """
+        from panel.config import config
+        area_type = getattr(config.design, '_notification_area', None)
+        if area_type is not None:
+            return area_type
+        if _state._notification_type is None:
+            from panel.io.notifications import NotificationArea
+            return NotificationArea
+        return _state._notification_type
+
+    def _resolve_notifications(self) -> NotificationAreaBase | None:
+        """
+        Returns the session's notification area, replacing it if it does not
+        match the session's design. The area is often created before the
+        design is selected, e.g. when the application configures it before
+        creating any components, so this is resolved again at render time.
+        """
+        notifications = self.notifications
+        if notifications is None or self.curdoc is None:
+            return notifications
+        area_type = self._notification_area_type()
+        if isinstance(notifications, area_type):
+            return notifications
+        from panel.io.notifications import NotificationAreaBase
+        params = {
+            k: v for k, v in notifications.param.values().items()
+            if k in NotificationAreaBase.param and k not in ('name', 'notifications')
+        }
+        resolved = area_type(**params)
+        for notification in notifications.notifications:
+            values = notification if isinstance(notification, dict) else notification.param.values()
+            if not values.get('_destroyed'):
+                resolved.send(
+                    values.get('message', ''), values.get('duration', 3000),
+                    values.get('notification_type'), values.get('background'),
+                    values.get('icon')
+                )
+        self._notifications[self.curdoc] = resolved
+        return resolved
 
     @property
     def refresh_token(self) -> str | None:
@@ -1508,31 +1653,62 @@ class _state(param.Parameterized):
             self._templates[self.curdoc] = template
         return template
 
+    def _decode_signed(self, name: str, value: str) -> bytes | None:
+        from tornado.web import decode_signed_value
+
+        from ..config import config
+        if not config.cookie_secret:
+            return None
+        # Accept every cookie the auth provider accepts (it uses oauth_expiry)
+        # without expiring sessions sooner than Tornado's 31 day default.
+        max_age = max(31, config.oauth_expiry)
+        return decode_signed_value(config.cookie_secret, name, value, max_age_days=max_age)
+
+    def _signed_user(self, cookies: dict[str, str]) -> str | None:
+        user = cookies.get('user')
+        decoded = None if user is None else self._decode_signed('user', user)
+        return None if decoded is None else decoded.decode('utf-8')
+
+    def _is_guest(self, request: t.Any) -> bool:
+        """
+        Whether the request identifies a guest, which requires a guest
+        cookie signed by the server, guest access to cover the request
+        path and no authenticated user.
+        """
+        from ..auth import BasicAuthProvider
+        from ..config import config
+        cookies = request.cookies if request is not None else {}
+        guest = cookies.get('is_guest')
+        if not guest or self._signed_user(cookies) is not None:
+            return False
+        if not config.oauth_optional:
+            path = (getattr(request, 'uri', None) or '').split('?', 1)[0]
+            if not any(
+                BasicAuthProvider._guest_endpoint_covers(gep, path)
+                for gep in config.oauth_guest_endpoints or []
+            ):
+                return False
+        return self._decode_signed('is_guest', guest) is not None
+
+    @property
+    def _session_request(self) -> t.Any:
+        return self.curdoc.session_context.request if self.curdoc and self.curdoc.session_context else None
+
     @property
     def user(self) -> str | None:
         """
         Returns the OAuth user if enabled.
         """
-        from tornado.web import decode_signed_value
-
-        from ..config import config
-        is_guest = self.cookies.get('is_guest')
-        if is_guest:
+        if self._is_guest(self._session_request):
             return "guest"
-
-        user = self.cookies.get('user')
-        if user is None or config.cookie_secret is None:
-            return None
-        decoded = decode_signed_value(config.cookie_secret, 'user', user)
-        return None if decoded is None else decoded.decode('utf-8')
+        return self._signed_user(self.cookies)
 
     @property
     def user_info(self) -> dict[str, t.Any] | None:
         """
         Returns the OAuth user information if enabled.
         """
-        is_guest = self.cookies.get('is_guest')
-        if is_guest:
+        if self._is_guest(self._session_request):
             return {"user": "guest", "username": "guest"}
         id_token = self._decode_cookie('id_token')
         if id_token is None:

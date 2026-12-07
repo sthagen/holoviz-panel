@@ -186,3 +186,41 @@ def test_accordion_active_on_init(document, comm):
         accordion = Accordion("1", "2", active=combination)
         accordion.get_root(document, comm=comm)
         assert accordion.active == combination
+
+
+def test_accordion_clone_retains_params():
+    accordion = Accordion(('A', "1"), ('B', "2"), active=[1], toggle=True, width=300)
+    clone = accordion.clone()
+
+    assert clone.active == [1]
+    assert clone.toggle
+    assert clone.width == 300
+    assert clone._names == ['A', 'B']
+
+    assert accordion.clone(width=400).width == 400
+
+
+def test_accordion_clone_drops_out_of_range_active():
+    accordion = Accordion(('A', 1), ('B', 2), ('C', 3), active=[0, 2])
+    assert accordion.clone(('A', 1), ('B', 2)).active == [0]
+    assert accordion.clone().active == [0, 2]
+    assert accordion.clone(('A', 1), active=[0]).active == [0]
+
+
+def test_accordion_labels():
+    accordion = Accordion(('A', Div()), ('B', Div()))
+    assert accordion.labels == ('A', 'B')
+
+    accordion[0] = ('C', Div())
+    assert accordion.labels == ('C', 'B')
+
+
+def test_accordion_set_labels(document, comm):
+    accordion = Accordion(('A', Div()), ('B', Div()))
+    model = accordion.get_root(document, comm=comm)
+
+    accordion.labels = ['X', 'Y']
+
+    assert accordion.labels == ('X', 'Y')
+    titles = [card.children[0].children[0].text for card in model.children]
+    assert ['X' in titles[0], 'Y' in titles[1]] == [True, True]

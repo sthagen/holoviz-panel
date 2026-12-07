@@ -8,10 +8,12 @@ import pytest
 from bokeh.models.widgets import FileInput as BkFileInput
 
 from panel import config
+from panel.models.widgets import EnterEvent
 from panel.widgets import (
-    ArrayInput, Checkbox, DatePicker, DateRangePicker, DatetimeInput,
-    DatetimePicker, DatetimeRangeInput, DatetimeRangePicker, FileInput,
-    FloatInput, IntInput, LiteralInput, StaticText, TextInput, TimePicker,
+    ArrayInput, Checkbox, ColorPicker, DatePicker, DateRangePicker,
+    DatetimeInput, DatetimePicker, DatetimeRangeInput, DatetimeRangePicker,
+    DatetimeRangeSlider, FileInput, FloatInput, IntInput, LiteralInput,
+    PasswordInput, StaticText, TextAreaInput, TextInput, TimePicker,
 )
 
 
@@ -186,6 +188,119 @@ def test_datetime_range_picker(document, comm):
         datetime_range_picker._process_events({'value': '2018-09-10 00:00:01'})
 
 
+@pytest.mark.parametrize('convert', [lambda v: v, lambda v: v.date(), np.datetime64], ids=['datetime', 'date', 'numpy'])
+@pytest.mark.parametrize('old_bounds,new_bounds', [
+    ((2024, 2024), (2024, 2025)),
+    ((2024, 2024), (2023, 2024)),
+    ((2024, 2024), (2025, 2025)),
+    ((2024, 2024), (2023, 2023)),
+    ((2023, 2025), (2024, 2024)),
+], ids=['extend-end', 'extend-start', 'shift-forward', 'shift-backward', 'shrink'])
+def test_datetime_range_picker_update_bounds_and_value(document, comm, convert, old_bounds, new_bounds):
+    start = datetime(old_bounds[0], 1, 1)
+    end = datetime(old_bounds[1], 12, 31)
+    new_start = datetime(new_bounds[0], 1, 1)
+    new_end = datetime(new_bounds[1], 12, 31)
+    picker = DatetimeRangePicker(
+        start=convert(start), end=convert(end), value=(convert(start), convert(end))
+    )
+    model = picker.get_root(document, comm=comm)
+
+    picker.param.update(
+        start=convert(new_start), end=convert(new_end), value=(convert(new_start), convert(new_end))
+    )
+
+    assert picker.value == (convert(new_start), convert(new_end))
+    assert picker.param.value.bounds == (new_start, new_end)
+    assert model.min_date == new_start.isoformat()
+    assert model.max_date == new_end.isoformat()
+    assert model.value == f'{new_start:%Y-%m-%d %H:%M:%S} to {new_end:%Y-%m-%d %H:%M:%S}'
+
+
+@pytest.mark.parametrize('bound', ['start', 'end'])
+def test_datetime_range_picker_invalid_batched_value(document, comm, bound):
+    start = datetime(2024, 1, 1)
+    end = datetime(2024, 12, 31)
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+    model = picker.get_root(document, comm=comm)
+    new_bound = datetime(2023, 1, 1) if bound == 'start' else datetime(2025, 12, 31)
+    outside = datetime(2022, 1, 1) if bound == 'start' else datetime(2026, 12, 31)
+    value = (outside, end) if bound == 'start' else (start, outside)
+
+    with pytest.raises(ValueError):
+        picker.param.update(**{bound: new_bound, 'value': value})
+
+    assert picker.value == (start, end)
+    assert model.value == '2024-01-01 00:00:00 to 2024-12-31 00:00:00'
+
+
+def test_datetime_range_picker_temporary_bounds_and_value():
+    start, end = datetime(2024, 1, 1), datetime(2024, 12, 31)
+    new_start, new_end = datetime(2025, 1, 1), datetime(2025, 12, 31)
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+
+    with picker.param.update(start=new_start, end=new_end, value=(new_start, new_end)):
+        assert picker.value == (new_start, new_end)
+
+    assert picker.value == (start, end)
+    assert picker.param.value.bounds == (start, end)
+
+
+@pytest.mark.parametrize('value', [
+    (datetime(2023, 1, 1), datetime(2024, 12, 31)),
+    (datetime(2024, 1, 1), datetime(2025, 12, 31)),
+])
+def test_datetime_range_picker_rejects_outside_value(value):
+    start, end = datetime(2024, 1, 1), datetime(2024, 12, 31)
+    with pytest.raises(ValueError):
+        DatetimeRangePicker(start=start, end=end, value=value)
+
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+    with pytest.raises(ValueError):
+        picker.value = value
+    assert picker.value == (start, end)
+
+
+def test_datetime_range_picker_controls_follow_bounds():
+    start, end = datetime(2024, 1, 1), datetime(2024, 12, 31)
+    new_start, new_end = datetime(2025, 1, 1), datetime(2025, 12, 31)
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+    controls = picker.controls(parameters=['value'], jslink=False)
+    control = controls.select(DatetimeRangeSlider)[0]
+
+    picker.param.update(start=new_start, end=new_end, value=(new_start, new_end))
+
+    assert control.start == new_start
+    assert control.end == new_end
+    assert control.value == (new_start, new_end)
+
+
+def test_datetime_range_picker_bounds_are_per_instance():
+    start, end = datetime(2024, 1, 1), datetime(2024, 12, 31)
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+    other = picker.clone()
+    new_end = datetime(2025, 12, 31)
+
+    picker.param.update(end=new_end, value=(start, new_end))
+
+    assert other.value == (start, end)
+    assert other.param.value.bounds == (start, end)
+    assert picker.param.value.bounds == (start, new_end)
+
+
+def test_datetime_range_picker_value_before_bounds_is_rejected():
+    start, end = datetime(2024, 1, 1), datetime(2024, 12, 31)
+    new_end = datetime(2025, 12, 31)
+    picker = DatetimeRangePicker(start=start, end=end, value=(start, end))
+
+    with pytest.raises(ValueError):
+        picker.param.update(value=(start, new_end), end=new_end)
+
+    assert picker.value == (start, end)
+    assert picker.end == end
+    assert picker.param.value.bounds == (start, end)
+
+
 def test_time_picker(document, comm):
     time_picker = TimePicker(label='Time Picker', value=dt_time(hour=18), format='H:i K')
     assert time_picker.value == dt_time(hour=18)
@@ -244,6 +359,17 @@ def test_literal_input(document, comm):
 
     with pytest.raises(ValueError):
         literal.value = []
+
+def test_literal_input_json_string_round_trip(document, comm):
+    literal = LiteralInput(value='abc', serializer='json', label='Literal')
+
+    widget = literal.get_root(document, comm=comm)
+
+    assert widget.value == '"abc"'
+
+    literal._process_events({'value': widget.value})
+    assert literal.value == 'abc'
+    assert widget.title == 'Literal'
 
 def test_literal_input_inheritance():
     """LiteralInput should be able to be subclassed as done in panel-material-ui."""
@@ -316,6 +442,61 @@ def test_text_input(document, comm):
     text.value = 'A'
     assert widget.value == 'A'
 
+@pytest.mark.parametrize('widget_type', [TextInput, TextAreaInput, PasswordInput])
+def test_text_input_set_value_none(widget_type, document, comm):
+    text = widget_type(value='ABC')
+
+    widget = text.get_root(document, comm=comm)
+
+    text.value = None
+    assert text.value is None
+    assert text.value_input is None
+    assert widget.value == ''
+    assert widget.value_input == ''
+
+def test_text_input_value_syncs_value_input_in_one_update(document, comm):
+    text = TextInput(value='ABC')
+    text.get_root(document, comm=comm)
+
+    # A Python-side value change carries value_input in the same update,
+    # a frontend change leaves value_input to the frontend
+    assert text._process_param_change({'value': 'X'}) == {'value': 'X', 'value_input': 'X'}
+    text._param__private.syncing.add('value')
+    try:
+        assert text._process_param_change({'value': 'X'}) == {'value': 'X'}
+    finally:
+        text._param__private.syncing.discard('value')
+
+def test_color_picker_set_value_none(document, comm):
+    picker = ColorPicker(value='#ff0000')
+
+    widget = picker.get_root(document, comm=comm)
+    assert widget.color == '#ff0000'
+
+    picker.value = None
+    assert picker.value is None
+    assert widget.color == '#000000'
+
+def test_text_input_value_input_synced_with_value(document, comm):
+    text = TextInput(value='ABC')
+
+    widget = text.get_root(document, comm=comm)
+
+    assert text.value_input == 'ABC'
+    assert widget.value_input == 'ABC'
+
+    text.value = 'CBA'
+    assert text.value_input == 'CBA'
+    assert widget.value_input == 'CBA'
+
+    # Pressing Enter sends the model's value_input and must not revert value
+    text._process_event(EnterEvent(model=widget, value_input=widget.value_input))
+    assert text.value == 'CBA'
+
+    # Frontend changes to value leave value_input to the frontend
+    text._process_events({'value': 'XYZ'})
+    assert text.value_input == 'CBA'
+
 def test_datetime_input(document, comm):
     dt_input = DatetimeInput(value=datetime(2018, 1, 1),
                              start=datetime(2017, 12, 31),
@@ -346,6 +527,21 @@ def test_datetime_input(document, comm):
 
     with pytest.raises(ValueError):
         dt_input.value = datetime(2017, 12, 30)
+
+
+@pytest.mark.parametrize('bounds, value, message', [
+    ({'start': datetime(2020, 1, 1)}, datetime(2019, 1, 1), 'on or after 2020-01-01 00:00:00'),
+    ({'end': datetime(2022, 1, 1)}, datetime(2023, 1, 1), 'on or before 2022-01-01 00:00:00'),
+])
+def test_datetime_input_one_sided_bounds(bounds, value, message):
+    dt_input = DatetimeInput(value=datetime(2021, 1, 1), **bounds)
+
+    with pytest.raises(ValueError, match=message):
+        dt_input.value = value
+    assert dt_input.value == datetime(2021, 1, 1)
+
+    with pytest.raises(ValueError, match=message):
+        DatetimeInput(value=value, **bounds)
 
 
 def test_datetime_range_input(document, comm):
@@ -390,6 +586,19 @@ def test_datetime_range_input(document, comm):
     dt_input._start._process_events({'value': '2018-01-01 00:00:00'})
     assert dt_input.value == (datetime(2018, 1, 1), datetime(2018, 1, 3))
     assert label.text == '<b>Datetime</b>: '
+
+
+@pytest.mark.parametrize('bounds', [
+    {},
+    {'start': datetime(2018, 1, 1)},
+    {'end': datetime(2018, 1, 10)},
+], ids=['no_bounds', 'start_only', 'end_only'])
+def test_datetime_range_input_without_value(bounds):
+    dt_input = DatetimeRangeInput(**bounds)
+
+    expected = (bounds.get('start'), bounds.get('end'))
+    assert dt_input.value == expected
+    assert (dt_input._start.value, dt_input._end.value) == expected
 
 
 def test_int_input(document, comm):

@@ -10,12 +10,16 @@ from functools import partial
 import numpy as np
 import param
 
-from bokeh.models import ColumnDataSource, ImportedStyleSheet
+from bokeh.models import ColumnDataSource
 from pyviz_comms import JupyterComm
 
+from ..io.resources import imported_stylesheet
 from ..io.state import state
 from ..reactive import ReactiveData
 from ..util import datetime_types, lazy_load
+from ..util.dataframe import (
+    column_names, is_dataframe, is_indexless, to_column_data, to_narwhals,
+)
 from ..viewable import Viewable
 from .base import ModelPane
 
@@ -351,6 +355,8 @@ class Perspective(ModelPane, ReactiveData):
             import pandas as pd
             if isinstance(object, pd.DataFrame):
                 return 0
+        if is_dataframe(object):
+            return 0
         return False
 
     def __init__(self, object=None, **params):
@@ -368,10 +374,18 @@ class Perspective(ModelPane, ReactiveData):
         # cover both construction and later assignment to .object.
         if self.applies(self.object) is False:
             self._type_error(self.object)
+        processed = self.object
         if isinstance(self.object, dict):
             ncols = len(self.object)
             df = data = self.object
+        elif is_indexless(self.object):
+            df = self.object
+            data = self._indexless_data(df)
+            ncols = len(data)
         else:
+            # stream() and patch() address the original frame, and keeping a
+            # reference makes pandas copy the shared columns before writing.
+            processed = self.object.copy(deep=False)
             df, kwargs = deconstruct_pandas(self.object)
             ncols = len(df.columns)
             data = {col: df[col].values for col in df.columns}
@@ -380,19 +394,34 @@ class Perspective(ModelPane, ReactiveData):
                     k: v for k, v in kwargs.items()
                     if getattr(self, k) is None
                 })
-        cols = {self._as_digit(c) for c in df}
+        cols = {self._as_digit(c) for c in column_names(df)}
         if len(cols) != ncols:
             raise ValueError("Integer columns must be unique when "
                              "converted to strings.")
-        return df, {str(k): self._cow(v) for k, v in data.items()}
+        return processed, {str(k): v for k, v in data.items()}
 
     @staticmethod
-    def _cow(v):
-        # Makes a copy if an numpy array is set to not writeable
-        # this is done by Pandas 3.0 Copy-On-Write
-        if isinstance(v, np.ndarray) and not v.flags.writeable:
-            return v.copy()
-        return v
+    def _indexless_data(df) -> dict[str, np.ndarray]:
+        import narwhals.stable.v2 as nw
+        nw_df = to_narwhals(df)
+        # Perspective does not support categoricals, cast them to strings
+        nw_df = nw_df.with_columns([
+            nw.col(col).cast(nw.String) for col, dtype in nw_df.schema.items()
+            if dtype in (nw.Categorical, nw.Enum)
+        ])
+        return to_column_data(nw_df.to_native())
+
+    def _apply_stream(self, ref, model, stream, rollover):
+        super()._apply_stream(ref, model, stream, rollover)
+        # Bokeh concatenates onto its own copy of each column, share ours instead
+        dict.update(model.source.data, self._data)
+
+    def _apply_patch(self, ref, model, patch):
+        data = model.source.data
+        # Bokeh patches in place, which must not write into the shared columns
+        dict.update(data, {col: np.array(data[col]) for col in patch})
+        super()._apply_patch(ref, model, patch)
+        dict.update(data, self._data)
 
     def _filter_properties(self, properties):
         ignored = list(Viewable.param)
@@ -455,7 +484,7 @@ class Perspective(ModelPane, ReactiveData):
             self._get_theme(params.get('theme', self.theme))
             css = getattr(self._bokeh_model, '__css__', [])
             params['stylesheets'] = [
-                ImportedStyleSheet(url=ss) for ss in css
+                imported_stylesheet(ss) for ss in css
             ] + params.get('stylesheets', self.stylesheets)
         if 'theme' in params and 'material' in params['theme']:
             params['theme'] = params['theme'].replace('material', 'pro')
@@ -478,9 +507,12 @@ class Perspective(ModelPane, ReactiveData):
         return props
 
     def _as_digit(self, col):
-        if self._processed is None or col in self._processed or col is None:
+        if self._processed is None or col is None:
             return col
-        elif col.isdigit() and int(col) in self._processed:
+        columns = column_names(self._processed)
+        if col in columns:
+            return col
+        elif col.isdigit() and int(col) in columns:
             return int(col)
         return col
 
@@ -508,6 +540,10 @@ class Perspective(ModelPane, ReactiveData):
         model = super()._get_model(doc, root, parent, comm)
         self._register_events('perspective-click', model=model, doc=doc, comm=comm)
         return model
+
+    def _update_pane(self, *events) -> None:
+        if not self._sent_by_stream(events):
+            super()._update_pane(*events)
 
     def _update(self, ref: str, model: Model) -> None:
         model.update(**self._get_properties(model.document, source=model.source))

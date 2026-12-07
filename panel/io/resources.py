@@ -17,6 +17,7 @@ import typing as t
 import uuid
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
@@ -24,11 +25,13 @@ import bokeh.embed.wrappers
 
 from bokeh.core.property.descriptors import UnsetValueError
 from bokeh.embed.bundle import (
-    CSS_RESOURCES as BkCSS_RESOURCES, URL, Bundle as BkBundle, _any,
-    _bundle_extensions, _use_mathjax, bundle_models, extension_dirs,
+    CSS_RESOURCES as BkCSS_RESOURCES, URL, Bundle as BkBundle,
+    _bundle_extensions, _query_extensions, _use_mathjax, _use_tables,
+    bundle_models, extension_dirs,
 )
+from bokeh.embed.util import contains_tex_string
 from bokeh.model import Model
-from bokeh.models import ImportedStyleSheet
+from bokeh.models import ImportedStyleSheet, InlineStyleSheet
 from bokeh.resources import Resources as BkResources, _get_server_urls
 from bokeh.settings import _Unset, settings as _settings
 from jinja2.environment import Environment
@@ -41,6 +44,8 @@ from .pages import page_theme
 from .state import state
 
 if t.TYPE_CHECKING:
+    from bokeh.core.has_props import HasProps
+    from bokeh.document import Document
     from bokeh.resources import Urls
 
     class TarballType(t.TypedDict, total=False):
@@ -103,6 +108,9 @@ def parse_template(*args, **kwargs):
 # Handle serving of the panel extension before session is loaded
 RESOURCE_MODE: MODES = 'server'
 NOTEBOOK_RESOURCES = False
+# Kernels inherit the environment of the Jupyter server that launched them,
+# which is the only reliable sign the server registered Panel's endpoint.
+JUPYTER_ENDPOINT_ENV = 'PANEL_JUPYTER_ENDPOINT'
 PANEL_DIR = Path(__file__).parent.parent
 DIST_DIR = PANEL_DIR / 'dist'
 BUNDLE_DIR = DIST_DIR / 'bundled'
@@ -209,6 +217,47 @@ def get_notebook_resources() -> bool:
     """Whether resource urls should use the Jupyter extension endpoint."""
     return NOTEBOOK_RESOURCES
 
+def jupyter_endpoint_available() -> bool:
+    """
+    Whether notebook output loads resources from Panel's Jupyter server
+    extension, as selected by `config.notebook_resources`.
+
+    By default that is the case if this process was launched by a Jupyter
+    server that serves the extension.
+    """
+    mode = config.notebook_resources
+    if mode == 'cdn':
+        return False
+    return mode == 'jupyter' or bool(os.environ.get(JUPYTER_ENDPOINT_ENV))
+
+def jupyter_endpoint_root() -> str:
+    """
+    The root url of the Jupyter server extension, e.g. ``/panel-preview/``.
+    """
+    # The render endpoint sets `rel_path` to its own `panel-preview` root
+    # already, so building on `base_url` there would double it. nbclassic
+    # never sets `rel_path`, so `base_url` is the raw server root there.
+    if state.rel_path and state.rel_path.rstrip('/').endswith('panel-preview'):
+        return f"{state.rel_path.rstrip('/')}/"
+    base_url = state.base_url.removesuffix('nbclassic/')
+    return f'{base_url}panel-preview/'
+
+def notebook_extension_url(path: str) -> str | None:
+    """
+    Resolves a ``static/extensions/<name>/...`` path against the Jupyter
+    server extension when notebook output is served by it.
+
+    Returns None if the endpoint is not in use, e.g. in a server session,
+    with inlined resources or when the endpoint is not available.
+    """
+    if (
+        config.inline or state._is_pyodide or state._is_server_session
+        or not (NOTEBOOK_RESOURCES and jupyter_endpoint_available())
+        or not path.startswith('static/extensions/')
+    ):
+        return None
+    return f'{jupyter_endpoint_root()}{path}'
+
 def set_default_resource_mode(mode: MODES, *, notebook: bool = False):
     """
     Sets the mode urls are resolved for outside a set_resource_mode block.
@@ -227,6 +276,20 @@ def set_default_resource_mode(mode: MODES, *, notebook: bool = False):
 
 def use_cdn() -> bool:
     return _settings.resources(default="server") != 'server' or state._is_pyodide
+
+def extension_cdn_map() -> list[tuple[str, str]]:
+    """
+    Pairs of server extension paths (``static/extensions/<name>/``) and
+    the CDN urls serving the same files, for Panel and every extension
+    with a CDN.
+    """
+    cdn_map = [(LOCAL_DIST, CDN_DIST)]
+    extension_cdns = {Path(path).resolve(): cdn for path, cdn in EXTENSION_CDN.items()}
+    for name, dist in extension_dirs.items():
+        cdn = extension_cdns.get(Path(dist).resolve())
+        if name != 'panel' and cdn:
+            cdn_map.append((f'static/extensions/{name}/', f"{cdn.rstrip('/')}/"))
+    return cdn_map
 
 def get_dist_path(cdn: bool | t.Literal['auto'] = 'auto') -> str:
     cdn = use_cdn() if cdn == 'auto' else cdn
@@ -355,6 +418,63 @@ def stylesheet_url(stylesheet: ImportedStyleSheet) -> str | None:
     except UnsetValueError:
         return None
 
+_STYLESHEET_SCOPE: ContextVar[tuple[Document, dict[str, ImportedStyleSheet]] | None] = ContextVar(
+    '_STYLESHEET_SCOPE', default=None
+)
+
+@contextmanager
+def stylesheet_scope(doc: Document | None):
+    """
+    Makes the ImportedStyleSheets already shared by the models on a
+    Document available to imported_stylesheet while the properties of
+    a component rendered into that Document are computed.
+    """
+    if doc is None:
+        yield
+        return
+    cache = state._stylesheets.get(doc)
+    if cache is None:
+        cache = state._stylesheets[doc] = {}
+    token = _STYLESHEET_SCOPE.set((doc, cache))
+    try:
+        yield
+    finally:
+        _STYLESHEET_SCOPE.reset(token)
+
+def imported_stylesheet(url: str) -> ImportedStyleSheet:
+    """
+    Returns an ImportedStyleSheet for the url. Within a stylesheet_scope
+    the stylesheet shared on the Document is returned if there is one,
+    since every component would otherwise construct its own only for it
+    to be replaced by the shared one when the stylesheets are resolved.
+    """
+    scope = _STYLESHEET_SCOPE.get()
+    if scope is not None:
+        doc, cache = scope
+        cached = cache.get(url)
+        if cached is not None and stylesheet_url(cached) is not None and cached.document in (None, doc):
+            return cached
+    return ImportedStyleSheet(url=url)
+
+def shared_inline_stylesheet(
+    css: str, cache: dict[str, InlineStyleSheet], doc: Document
+) -> InlineStyleSheet:
+    """
+    Returns the InlineStyleSheet holding the CSS on a Document, creating
+    it on first use so every model on the Document references the same
+    instance. A cached stylesheet is replaced if it was destroyed along
+    with a previous Document or is still attached to another one.
+    """
+    cached = cache.get(css)
+    if cached is not None:
+        try:
+            if cached.css == css and cached.document in (None, doc):
+                return cached
+        except UnsetValueError:
+            pass
+    cache[css] = stylesheet = InlineStyleSheet(css=css)
+    return stylesheet
+
 def patch_stylesheet(stylesheet, dist_url):
     url = stylesheet_url(stylesheet)
     if url is None:
@@ -441,11 +561,15 @@ def patch_model_css(root: Model, dist_url: str):
     """
     # Patch model CSS properties
     doc = root.document
+    stylesheets: t.Iterable[Model]
     if doc:
         held = doc.callbacks.hold_value
         events = list(doc.callbacks._held_events)
         doc.hold()
-    for stylesheet in root.select({'type': ImportedStyleSheet}):
+        stylesheets = [m for m in _document_models(doc) if isinstance(m, ImportedStyleSheet)]
+    else:
+        stylesheets = root.select({'type': ImportedStyleSheet})
+    for stylesheet in stylesheets:
         patch_stylesheet(stylesheet, dist_url)
     if doc:
         doc.callbacks._held_events = events
@@ -460,9 +584,19 @@ def global_css(name: str) -> str:
     else:
         return f'{CDN_DIST}css/{name}.css'
 
+_BUNDLED_FILES: dict[tuple, list[str]] = {}
+
 def bundled_files(model: Model, file_type: str = 'javascript') -> list[str]:
-    name = model.__name__.lower()
     raw_files = getattr(model, f"__{file_type}_raw__", [])
+    if config.autoreload:
+        return _bundled_files(model, file_type, raw_files)
+    key = (model, file_type, RESOURCE_MODE, config.npm_cdn, tuple(raw_files))
+    if key in _BUNDLED_FILES:
+        return list(_BUNDLED_FILES[key])
+    return list(remember(_BUNDLED_FILES, key, _bundled_files(model, file_type, raw_files), limit=256))
+
+def _bundled_files(model: Model, file_type: str, raw_files: list[str]) -> list[str]:
+    name = model.__name__.lower()
     for cls in model.__mro__[1:]:
         cls_files = getattr(cls, f"__{file_type}_raw__", [])
         if raw_files is cls_files:
@@ -502,6 +636,61 @@ def bundled_files(model: Model, file_type: str = 'javascript') -> list[str]:
             files.append(url)
     return files
 
+def model_registry_key() -> tuple[type, ...]:
+    """
+    Identifies the current contents of Bokeh's model registry.
+
+    Caches derived from the registry key on this rather than on its size,
+    since tests (and ``Model.clear_extensions``) unregister and re-register
+    classes, which leaves the size unchanged.
+    """
+    return tuple(Model.model_class_reverse_map.values())
+
+
+def remember(cache: dict, key: t.Hashable, value: t.Any, limit: int = 32) -> t.Any:
+    """
+    Stores a value in a bounded cache, evicting the oldest entry first.
+    """
+    if len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+    return value
+
+
+_SORTED_MODELS: tuple[tuple[type, ...], list[type]] | None = None
+
+def sorted_model_classes() -> list[type]:
+    """
+    The registered model classes sorted by qualified name.
+    """
+    global _SORTED_MODELS
+    registry = Model.model_class_reverse_map
+    key = tuple(registry.values())
+    if _SORTED_MODELS is None or _SORTED_MODELS[0] != key:
+        _SORTED_MODELS = (key, [cls for _, cls in sorted(registry.items(), key=lambda item: item[0])])
+    return _SORTED_MODELS[1]
+
+
+def loaded_custom_classes() -> list[type]:
+    """The ReactiveHTML/ReactiveESM classes whose extension is loaded."""
+    from ..reactive import ReactiveCustomBase
+    return [
+        cls for cls in _descendents(ReactiveCustomBase, concrete=True) if cls._loaded()
+    ]
+
+
+_EXTENSION_MODULES: tuple[tuple[int, int], dict[str, str]] = ((0, 0), {})
+
+def _extension_modules() -> dict[str, str]:
+    """Maps the module of an extension's models to the extension name."""
+    global _EXTENSION_MODULES
+    imports = extension._imports
+    key = (id(imports), len(imports))
+    if _EXTENSION_MODULES[0] != key:
+        _EXTENSION_MODULES = (key, {module: name for name, module in imports.items()})
+    return _EXTENSION_MODULES[1]
+
+
 def extension_declared(cls: type) -> bool:
     """
     Whether a model class' extension was declared in this session.
@@ -513,7 +702,7 @@ def extension_declared(cls: type) -> bool:
     extensions = state._extensions
     if extensions is None:
         return True
-    ext = {module: name for name, module in extension._imports.items()}.get(cls.__module__)
+    ext = _extension_modules().get(cls.__module__)
     return ext is None or ext in extensions
 
 
@@ -535,10 +724,141 @@ def module_tags(
     return tags + list(exports.items())
 
 
-def _panel_use_mathjax(roots) -> bool:
-    """Whether any model in roots is a Panel HTML model (may need MathJax)."""
+def _referenced_models(roots) -> set[HasProps]:
+    models: set[HasProps] = set()
+    for root in roots:
+        models |= root.references()
+    return models
+
+
+def _document_models(doc) -> set[HasProps]:
+    """
+    All models of a Document, from its model index when that is current.
+
+    The index is only recomputed once a ``freeze`` block exits, so while
+    frozen the roots have to be walked.
+    """
+    manager = doc.models
+    if getattr(manager, '_freeze_count', 0):
+        models: set[HasProps] = set()
+        for root in doc.roots:
+            models |= root.references()
+        return models
+    return set(manager)
+
+
+def _reachable_models(roots) -> set[HasProps]:
+    """
+    All models reachable from roots, read off the Document's model index
+    instead of walking the references when the roots are attached to one.
+    """
+    doc = None
+    for root in roots:
+        if root.document is None or (doc is not None and root.document is not doc):
+            break
+        doc = root.document
+    else:
+        if doc is not None:
+            return _document_models(doc)
+    models: set[HasProps] = set()
+    for root in roots:
+        models |= root.references()
+    return models
+
+
+def _panel_use_mathjax(models: set[HasProps]) -> bool:
+    """
+    Whether any Panel markup model needs MathJax, i.e. a MathJax pane is
+    present or an HTML model has math enabled and its text contains a
+    pair of MathJax delimiters.
+    """
     from ..models.markup import HTML as PanelHTML
-    return _any(roots, lambda obj: isinstance(obj, PanelHTML))
+    for obj in models:
+        if type(obj).__module__ == 'panel.models.mathjax':
+            return True
+        if (
+            isinstance(obj, PanelHTML) and not obj.disable_math
+            and contains_tex_string(obj.text)
+        ):
+            return True
+    return False
+
+
+def _panel_use_tables(models: set[HasProps]) -> bool:
+    """
+    Whether any model requires the bokeh-tables bundle.
+
+    Tabulator renders without it, but Bokeh's DataTable and DataCube need it
+    and so do extensions defining custom cell editors or formatters.
+    """
+    from bokeh.models.widgets.tables import CellEditor, CellFormatter
+    return _use_tables(models) or _query_extensions(
+        models, lambda cls: issubclass(cls, (CellEditor, CellFormatter))
+    )
+
+
+_EXTENSION_BUNDLES: dict[tuple, list] = {}
+
+def _extension_bundles(resources: BkResources) -> list:
+    """
+    The bundles of every registered extension, cached per resource
+    configuration since computing them reads each extension's package
+    metadata from disk.
+    """
+    if config.autoreload:
+        return _bundle_extensions(None, resources)
+    key = (
+        resources.mode, resources.root_url, resources.minified, _settings.dev,
+        model_registry_key()
+    )
+    if key in _EXTENSION_BUNDLES:
+        return list(_EXTENSION_BUNDLES[key])
+    return list(remember(_EXTENSION_BUNDLES, key, _bundle_extensions(None, resources)))
+
+
+
+def _resource_key(url: str) -> str:
+    """
+    Normalizes a resource url for duplicate detection: the scheme, a leading
+    ./ and the ?v= cache buster do not make it a different file.
+    """
+    url = str(url)
+    url = re.sub(r'^(https?:)?//', '', url)
+    url = url.removeprefix('./')
+    return re.sub(r'\?v=[^&#]*$', '', url)
+
+
+def dedupe_template_resources(
+    template_resources: ResourcesType, bundle: BkBundle
+) -> ResourcesType:
+    """
+    Drops template resources the page already loads through the bundle,
+    or earlier in the template resources, keeping the remaining order.
+
+    A design's resources are declared on the Document bundle and on the
+    template rendering it, so without this a template page loads e.g. the
+    fast-components module and the font stylesheet twice.
+    """
+    seen = {
+        _resource_key(url) for url in (
+            list(bundle.js_files) + list(getattr(bundle, 'js_modules', [])) +
+            list(bundle.css_files)
+        )
+    }
+    deduped = t.cast('ResourcesType', dict(template_resources))
+    for rtype in ('js', 'js_modules', 'css'):
+        resources = template_resources.get(rtype)
+        if not resources:
+            continue
+        kept: dict[str, str] = {}
+        for name, url in resources.items():  # type: ignore
+            key = _resource_key(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            kept[name] = url
+        deduped[rtype] = kept  # type: ignore
+    return deduped
 
 
 def bundle_resources(
@@ -550,31 +870,99 @@ def bundle_resources(
 ):
     from ..config import panel_extension as ext
     global RESOURCE_MODE
-    if not isinstance(resources, Resources):
-        resources = Resources.from_bokeh(resources, notebook=notebook)
+    panel_resources = (
+        resources if isinstance(resources, Resources) else
+        Resources.from_bokeh(resources, notebook=notebook)
+    )
+    RESOURCE_MODE = mode = panel_resources.mode if panel_resources is not None else "inline"
+
+    models = _reachable_models(roots) if roots else set()
+
+    if isinstance(enable_mathjax, bool):
+        use_mathjax = enable_mathjax
+    elif roots:
+        use_mathjax = (
+            'mathjax' in ext._loaded_extensions or
+            _use_mathjax(models) or
+            _panel_use_mathjax(models)
+        )
+    else:
+        use_mathjax = 'mathjax' in ext._loaded_extensions
+
+    # Notebooks load resources before anything is rendered, so we cannot
+    # know whether a table will be displayed later and always load it
+    use_tables = (
+        notebook or roots is None or 'bokeh-tables' in ext._loaded_extensions or
+        _panel_use_tables(models)
+    )
+
+    # Everything below only depends on the resources, the session configuration
+    # and which models are registered, so a repeat request reuses the bundle.
+    bundle: dict[str, t.Any]
+    if config.autoreload:
+        bundle = _build_bundle(panel_resources, mode, reloading, use_mathjax, use_tables)
+    else:
+        key = _bundle_key(panel_resources, reloading, use_mathjax, use_tables)
+        cached = _BUNDLE_CACHE.get(key)
+        if cached is None:
+            cached = remember(
+                _BUNDLE_CACHE, key, _build_bundle(panel_resources, mode, reloading, use_mathjax, use_tables)
+            )
+        bundle = cached
+    return Bundle(
+        css_files=list(bundle['css_files']),
+        css_raw=list(bundle['css_raw']),
+        hashes=dict(bundle['hashes']),
+        js_files=list(bundle['js_files']),
+        js_raw=list(bundle['js_raw']),
+        js_module_exports=dict(bundle['js_module_exports']),
+        js_modules=list(bundle['js_modules']),
+        resource_declarations=bundle['resource_declarations'],
+        notebook=notebook,
+    )
+
+
+_BUNDLE_CACHE: dict[tuple, dict[str, t.Any]] = {}
+
+def _bundle_key(resources: Resources, reloading: bool, use_mathjax: bool, use_tables: bool) -> tuple:
+    extensions = state._extensions
+    notifications = state.notifications if config.notifications else None
+    return (
+        resources.mode, resources.version, resources.minified, resources.dev,
+        resources.log_level, resources._root_url, tuple(resources.components),
+        resources.base_dir, resources.root_dir, resources.absolute,
+        resources.notebook, resources.path_versioner,
+        reloading, use_mathjax, use_tables,
+        state.rel_path, state.base_url, state._is_pyodide, state._is_server_session,
+        None if extensions is None else frozenset(extensions),
+        tuple(extension._loaded_extensions), frozenset(loaded_custom_classes()),
+        config.design, tuple(config.css_files), tuple(config.js_files.items()),
+        tuple(config.js_modules.items()), tuple(config.raw_css), tuple(config.global_css),
+        config.global_loading_spinner, config.loading_spinner, config.loading_color,
+        config.loading_max_height, config.npm_cdn, config.lazy_resources,
+        config.notebook_resources, config.inline,
+        tuple(notifications._stylesheets) if notifications else None,
+        jupyter_endpoint_available(), NOTEBOOK_RESOURCES, _settings.dev,
+        _settings.resources(default='server'), model_registry_key(), len(EXTENSION_CDN),
+    )
+
+
+def _build_bundle(
+    resources: Resources, mode: str, reloading: bool, use_mathjax: bool, use_tables: bool
+) -> dict[str, t.Any]:
     js_resources = css_resources = resources
-    RESOURCE_MODE = mode = js_resources.mode if resources is not None else "inline"
 
     js_files = []
     js_raw = []
     css_files = []
     css_raw = []
 
-    if isinstance(enable_mathjax, bool):
-        use_mathjax = enable_mathjax
-    elif roots:
-        use_mathjax = (
-            _use_mathjax(roots) or
-            _panel_use_mathjax(roots) or
-            'mathjax' in ext._loaded_extensions
-        )
-    else:
-        use_mathjax = 'mathjax' in ext._loaded_extensions
-
     if js_resources:
         js_resources = js_resources.clone()
         if not use_mathjax and "bokeh-mathjax" in js_resources.components:
             js_resources.components.remove("bokeh-mathjax")
+        if not use_tables and "bokeh-tables" in js_resources.components:
+            js_resources.components.remove("bokeh-tables")
         if reloading:
             js_resources.components.clear()
 
@@ -584,7 +972,7 @@ def bundle_resources(
     css_files.extend(css_resources.css_files)
     css_raw.extend(css_resources.css_raw)
 
-    extensions = _bundle_extensions(None, js_resources)
+    extensions = _extension_bundles(js_resources)
     if reloading:
         extensions = [
             ext for ext in extensions if not (ext.cdn_url is not None and str(ext.cdn_url).startswith('https://unpkg.com/@holoviz/panel@'))
@@ -617,7 +1005,7 @@ def bundle_resources(
 
     hashes = js_resources.hashes if js_resources else {}
 
-    return Bundle(
+    return dict(
         css_files=[URL(css_file) for css_file in css_files],
         css_raw=css_raw,
         hashes=hashes,
@@ -626,7 +1014,6 @@ def bundle_resources(
         js_module_exports=resources.js_module_exports,
         js_modules=resources.js_modules,
         resource_declarations=resources.resource_declarations,
-        notebook=notebook,
     )
 
 
@@ -673,7 +1060,11 @@ class ResourceComponent:
         except Exception:
             is_file = False
         if is_file or (state._is_pyodide and not isurl(resource)):
-            return f'{prefixed_dist}bundled/{resource_path}'
+            # Versioned so the server may cache it; a module keeps its
+            # bare url since relative imports between modules would
+            # otherwise load a second instance of it.
+            version = f'?v={JS_VERSION}' if resource_type in ('js', 'css') and not cdn else ''
+            return f'{prefixed_dist}bundled/{resource_path}{version}'
         elif isurl(resource):
             return resource
         elif resolve_custom_path(cls, resource):
@@ -781,7 +1172,7 @@ class Resources(BkResources):
         """ Collect external resources set on resource_attr attribute of all models."""
         external_resources: list[str] = []
 
-        for _, cls in sorted(Model.model_class_reverse_map.items(), key=lambda arg: arg[0]):
+        for cls in sorted_model_classes():
             if not extension_declared(cls):
                 continue
             external: list[str] | str | None = getattr(cls, resource_attr, None)
@@ -795,6 +1186,42 @@ class Resources(BkResources):
                         external_resources.append(e)
 
         return external_resources
+
+    @property
+    def _jupyter_endpoint(self) -> bool:
+        # Embedders such as nteract pass notebook=True without serving
+        # the endpoint, so the flag alone must not trigger the rewrite.
+        return self.notebook and jupyter_endpoint_available()
+
+    def _cdn_urls(self) -> Urls:
+        # BokehJS is served by the extension's static handler as well, so
+        # asking Bokeh for server urls rooted there keeps its own naming
+        # and cache busting rather than rewriting the CDN urls after the
+        # fact, which depend on the release channel and version string.
+        if self._jupyter_endpoint:
+            from bokeh.server.views.static_handler import StaticHandler
+            return _get_server_urls(
+                jupyter_endpoint_root(),
+                False if self.dev else self.minified,
+                StaticHandler.append_version
+            )
+        return super()._cdn_urls()
+
+    def jupyter_cdn_map(self) -> list[tuple[str, str]]:
+        """
+        Pairs of paths relative to the Jupyter server extension root and
+        the CDN urls serving the same files.
+
+        Lets the notebook bootstrap load the files from the CDN when the
+        endpoint cannot serve them, e.g. in an exported notebook.
+        """
+        cdn_map = extension_cdn_map()
+        minified = False if self.dev else self.minified
+        components = list(self.components)
+        cdn_urls = super()._cdn_urls().urls(components, 'js')
+        server_urls = _get_server_urls('', minified).urls(components, 'js')
+        cdn_map.extend(zip(server_urls, cdn_urls, strict=True))
+        return cdn_map
 
     def _server_urls(self) -> Urls:
         return _get_server_urls(
@@ -819,7 +1246,7 @@ class Resources(BkResources):
             for resource in getattr(model, resource_type, []):
                 if isinstance(resource, pathlib.PurePath):
                     continue
-                if self.mode == 'cdn':
+                if self.mode == 'cdn' and not self._jupyter_endpoint:
                     resource = resolve_resource_cdn(resource)
                 if state.rel_path:
                     resource = resource.removeprefix(state.rel_path+'/')
@@ -835,9 +1262,13 @@ class Resources(BkResources):
         new_resources = []
         version_suffix = f'?v={JS_VERSION}'
         cdn_base = f'{config.npm_cdn}/@holoviz/panel@{JS_VERSION}/dist/'
+        endpoint = jupyter_endpoint_root() if self._jupyter_endpoint else None
         for resource in resources:
             if not isinstance(resource, str):
                 resource = str(resource)
+            if endpoint and resource.startswith(endpoint):
+                new_resources.append(resource)
+                continue
             resource = resource.replace('https://unpkg.com', config.npm_cdn)
             if resource.startswith(cdn_base):
                 resource = resource.replace(cdn_base, CDN_DIST)
@@ -854,20 +1285,11 @@ class Resources(BkResources):
                     resource = f'{self.root_url}{resource}'
             if resource.endswith('.css') and not resource.startswith(('http:', 'https:')):
                 resource += version_suffix
-            if self.notebook:
-                # The render endpoint sets `rel_path` to its own
-                # `panel-preview` root already, so building on `base_url`
-                # there would double it. nbclassic never sets `rel_path`,
-                # so `base_url` is the raw server root there instead.
-                if state.rel_path and state.rel_path.rstrip('/').endswith('panel-preview'):
-                    endpoint = f"{state.rel_path.rstrip('/')}/static/extensions/panel/"
-                else:
-                    base_url = state.base_url.removesuffix('nbclassic/')
-                    endpoint = f'{base_url}panel-preview/static/extensions/panel/'
+            if endpoint:
                 if resource.startswith(CDN_DIST):
-                    resource = endpoint + resource.removeprefix(CDN_DIST)
-                elif resource.startswith(LOCAL_DIST):
-                    resource = endpoint + resource.removeprefix(LOCAL_DIST)
+                    resource = f'{endpoint}{LOCAL_DIST}' + resource.removeprefix(CDN_DIST)
+                elif resource.startswith('static/extensions/'):
+                    resource = f'{endpoint}{resource}'
             new_resources.append(resource)
         return new_resources
 

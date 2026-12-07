@@ -7,14 +7,17 @@ from urllib.parse import urljoin
 import bokeh
 import pytest
 
+from bokeh.document import Document
+from bokeh.models import ImportedStyleSheet
 from packaging.version import Version
 
 from panel.config import config, panel_extension as extension
 from panel.custom import JSComponent
 from panel.io.resources import (
     CDN_DIST, DIST_DIR, JS_RESOURCES, JS_VERSION, PANEL_DIR, Resources,
-    component_resource_path, module_tags, resolve_custom_path,
-    resolve_resource_cdn, resolve_stylesheet, set_resource_mode,
+    bundle_resources, component_resource_path, imported_stylesheet,
+    module_tags, resolve_custom_path, resolve_resource_cdn, resolve_stylesheet,
+    set_resource_mode, stylesheet_scope,
 )
 from panel.io.state import set_curdoc, state
 from panel.models.tabulator import TABULATOR_VERSION
@@ -114,7 +117,45 @@ def test_resources_cdn():
     ]
 
 
-def test_notebook_resources_respect_jupyterhub_base_url():
+def _uses_bokeh_tables(bundle):
+    return any('bokeh-tables' in str(url) for url in bundle.js_files)
+
+def test_bundle_resources_tabulator_skips_bokeh_tables(document, comm, monkeypatch):
+    pd = pytest.importorskip('pandas')
+    from panel.widgets import Tabulator
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = Tabulator(pd.DataFrame({'a': [1, 2]})).get_root(document, comm)
+    assert not _uses_bokeh_tables(bundle_resources([model], Resources(mode='cdn')))
+
+def test_bundle_resources_nested_datatable_loads_bokeh_tables(document, comm, monkeypatch):
+    from bokeh.models import DataTable
+
+    from panel.layout import Column
+    from panel.pane import Bokeh
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = Column(Bokeh(DataTable())).get_root(document, comm)
+    assert _uses_bokeh_tables(bundle_resources([model], Resources(mode='cdn')))
+
+def test_bundle_resources_tables_extension_loads_bokeh_tables(document, comm, monkeypatch):
+    monkeypatch.setattr(extension, '_loaded_extensions', ['bokeh-tables'])
+    model = Button().get_root(document, comm)
+    assert _uses_bokeh_tables(bundle_resources([model], Resources(mode='cdn')))
+
+def test_bundle_resources_notebook_loads_bokeh_tables(monkeypatch):
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    assert _uses_bokeh_tables(bundle_resources(None, Resources(mode='cdn')))
+
+
+def test_notebook_resources_without_jupyter_endpoint_keep_cdn():
+    """
+    Embedders such as nteract render with notebook=True but have no Jupyter
+    server serving Panel's endpoint, so CDN urls must stay untouched.
+    """
+    resource = f'{CDN_DIST}bundled/datatabulator/tabulator-tables@{TABULATOR_VERSION}/dist/js/tabulator.min.js'
+    assert Resources(mode='cdn', notebook=True).adjust_paths([resource]) == [resource]
+
+
+def test_notebook_resources_respect_jupyterhub_base_url(jupyter_endpoint):
     resource = f'{CDN_DIST}bundled/datatabulator/tabulator-tables@{TABULATOR_VERSION}/dist/js/tabulator.min.js'
     with edit_readonly(state):
         state.base_url = '/user/alice/'
@@ -130,7 +171,7 @@ def test_notebook_resources_respect_jupyterhub_base_url():
     ]
 
 
-def test_notebook_resources_do_not_double_render_endpoint_root():
+def test_notebook_resources_do_not_double_render_endpoint_root(jupyter_endpoint):
     """
     The render endpoint sets `rel_path` to its own `panel-preview` root
     already, so it must not be appended a second time on top of
@@ -268,7 +309,7 @@ def test_resources_design_server(document):
         with set_curdoc(document):
             extension(design='bootstrap')
             assert resources.js_files[-1:] == [
-                'static/extensions/panel/bundled/bootstrap5/js/bootstrap.bundle.min.js'
+                f'static/extensions/panel/bundled/bootstrap5/js/bootstrap.bundle.min.js?v={JS_VERSION}'
             ]
 
 def test_resources_design_cdn(document):
@@ -352,3 +393,150 @@ def test_resolve_resource_cdn_custom_esm(panel_test_cdn):
     resources = Resources(mode='cdn')
 
     assert resources.css_files == ['https://panel-test.holoviz.org/assets/custom.css']
+
+
+def test_notebook_resources_load_bokeh_from_jupyter_endpoint(jupyter_endpoint):
+    """
+    BokehJS has to come from the endpoint's own static handler, using the
+    versioned server urls rather than the CDN urls, whose path depends on
+    the release channel and version string.
+    """
+    js_files = Resources(mode='cdn', notebook=True, minified=True).js_files
+    bokeh_files = [url for url in js_files if '/bokeh' in url]
+
+    assert bokeh_files
+    assert not any('cdn.bokeh.org' in url for url in js_files)
+    for url in bokeh_files:
+        assert re.match(r'/panel-preview/static/js/bokeh(-\w+)?\.min\.js\?v=\w+$', url)
+
+
+def test_notebook_resources_rewrite_extension_paths_to_jupyter_endpoint(jupyter_endpoint):
+    resources = Resources(mode='cdn', notebook=True)
+    assert resources.adjust_paths(['static/extensions/panel-foo/foo.bundle.js']) == [
+        '/panel-preview/static/extensions/panel-foo/foo.bundle.js'
+    ]
+
+
+def test_jupyter_cdn_map(tmp_path, monkeypatch):
+    from bokeh.embed.bundle import extension_dirs
+
+    from panel.io.resources import EXTENSION_CDN
+
+    monkeypatch.setitem(extension_dirs, 'panel-foo', tmp_path)
+    monkeypatch.setitem(EXTENSION_CDN, tmp_path, 'https://cdn.holoviz.org/panel-foo/v1.0.0')
+
+    cdn_map = dict(Resources(mode='cdn', notebook=True, minified=True).jupyter_cdn_map())
+
+    assert cdn_map['static/extensions/panel/'] == CDN_DIST
+    assert cdn_map['static/extensions/panel-foo/'] == 'https://cdn.holoviz.org/panel-foo/v1.0.0/'
+    assert cdn_map['static/js/bokeh.min.js'] == f'https://cdn.bokeh.org/bokeh/{bk_prefix}/bokeh-{bokeh_version}.min.js'
+    assert cdn_map['static/js/bokeh-widgets.min.js'] == f'https://cdn.bokeh.org/bokeh/{bk_prefix}/bokeh-widgets-{bokeh_version}.min.js'
+
+
+def _uses_bundle(bundle, name):
+    return any(name in str(url) for url in bundle.js_files)
+
+def test_bundle_resources_markdown_skips_mathjax(document, comm, monkeypatch):
+    from panel.pane import Markdown
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = Markdown('# Title').get_root(document, comm)
+    assert not _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-mathjax')
+
+def test_bundle_resources_nested_markdown_math_loads_mathjax(document, comm, monkeypatch):
+    from panel.layout import Column
+    from panel.pane import Markdown
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = Column(Markdown('Euler $$e^{i\\pi}+1=0$$')).get_root(document, comm)
+    assert _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-mathjax')
+
+def test_bundle_resources_html_math_disabled_skips_mathjax(document, comm, monkeypatch):
+    from panel.pane import HTML
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = HTML('$$x$$', disable_math=True).get_root(document, comm)
+    assert not _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-mathjax')
+
+def test_bundle_resources_html_math_enabled_loads_mathjax(document, comm, monkeypatch):
+    from panel.pane import HTML
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = HTML('$$x$$', disable_math=False).get_root(document, comm)
+    assert _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-mathjax')
+
+def test_bundle_resources_mathjax_extension_loads_mathjax(document, comm, monkeypatch):
+    monkeypatch.setattr(extension, '_loaded_extensions', ['mathjax'])
+    model = Button().get_root(document, comm)
+    assert _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-mathjax')
+
+def test_bundle_resources_always_loads_bokeh_gl(document, comm, monkeypatch):
+    # A plot added after the page loaded cannot render with webgl unless
+    # the gl bundle was loaded up front, so it is never pruned.
+    from bokeh.plotting import figure
+
+    from panel.layout import Column
+    from panel.pane import Bokeh
+    monkeypatch.setattr(extension, '_loaded_extensions', [])
+    model = Column(Button(), Bokeh(figure())).get_root(document, comm)
+    assert _uses_bundle(bundle_resources([model], Resources(mode='cdn')), 'bokeh-gl')
+
+def test_dedupe_template_resources():
+    from bokeh.embed.bundle import URL
+
+    from panel.io.resources import Bundle, dedupe_template_resources
+    bundle = Bundle(
+        js_files=[URL('./static/extensions/panel/bundled/lib/lib.min.js')],
+        js_modules=['./static/extensions/panel/bundled/fast/js/fast_design.js'],
+        css_files=[URL('https://fonts.googleapis.com/css?family=Open+Sans')],
+        js_raw=[], css_raw=[], hashes={},
+    )
+    template_resources = {
+        'js': {
+            'lib': f'static/extensions/panel/bundled/lib/lib.min.js?v={JS_VERSION}',
+            'other': 'static/extensions/panel/bundled/other/other.js',
+        },
+        'js_modules': {'fast': 'static/extensions/panel/bundled/fast/js/fast_design.js'},
+        'css': {
+            'font': '//fonts.googleapis.com/css?family=Open+Sans',
+            'roboto': 'https://fonts.googleapis.com/css?family=Roboto',
+            'roboto_again': 'https://fonts.googleapis.com/css?family=Roboto',
+        },
+        'raw_css': ['body {}'],
+    }
+    assert dedupe_template_resources(template_resources, bundle) == {
+        'js': {'other': 'static/extensions/panel/bundled/other/other.js'},
+        'js_modules': {},
+        'css': {'roboto': 'https://fonts.googleapis.com/css?family=Roboto'},
+        'raw_css': ['body {}'],
+    }
+
+
+def test_imported_stylesheet_reuses_document_stylesheet(document):
+    url = 'https://example.com/custom.css'
+    assert imported_stylesheet(url) is not imported_stylesheet(url)
+
+    with stylesheet_scope(document):
+        stylesheet = imported_stylesheet(url)
+        assert stylesheet.url == url
+        assert imported_stylesheet(url) is not stylesheet
+        state._stylesheets[document][url] = stylesheet
+        assert imported_stylesheet(url) is stylesheet
+    assert imported_stylesheet(url) is not stylesheet
+
+    with stylesheet_scope(Document()):
+        assert imported_stylesheet(url) is not stylesheet
+
+
+def test_imported_stylesheet_skips_stale_document_stylesheet(document):
+    url = 'https://example.com/custom.css'
+    other = Document()
+    attached = ImportedStyleSheet(url=url)
+    other.add_root(attached)
+    state._stylesheets[document] = {url: attached}
+    with stylesheet_scope(document):
+        assert imported_stylesheet(url) is not attached
+
+    destroyed = ImportedStyleSheet(url=url)
+    destroyed.destroy()
+    state._stylesheets[document] = {url: destroyed}
+    with stylesheet_scope(document):
+        stylesheet = imported_stylesheet(url)
+    assert stylesheet is not destroyed
+    assert stylesheet.url == url

@@ -541,6 +541,24 @@ def test_tabs_clone_kwargs():
     assert clone.sizing_mode == 'stretch_height'
 
 
+def test_tabs_clone_retains_params():
+    tabs = Tabs(('A', Div()), ('B', Div()), closable=True, tabs_location='left', active=1)
+    clone = tabs.clone()
+
+    assert clone.closable
+    assert clone.tabs_location == 'left'
+    assert clone.active == 1
+    assert clone.labels == ('A', 'B')
+
+
+def test_tabs_clone_kwargs_override_params():
+    tabs = Tabs(('A', Div()), closable=True, tabs_location='left')
+    clone = tabs.clone(tabs_location='right')
+
+    assert clone.closable
+    assert clone.tabs_location == 'right'
+
+
 def test_tabs_setitem_out_of_bounds(document, comm):
     div1 = Div()
     div2 = Div()
@@ -664,7 +682,7 @@ def test_tabs_clear(document, comm):
     model = tabs.get_root(document, comm=comm)
 
     tabs.clear()
-    assert tabs._names == []
+    assert tabs.labels == ()
     assert len(model.tabs) == 0
     assert p1._models == p2._models == {}
 
@@ -679,3 +697,80 @@ def test_tabs_pane_update(document, comm):
     new_div = Div()
     tabs[1].object = new_div
     assert model.tabs[1].child is new_div
+
+
+def test_tabs_setitem_rename_same_object(document, comm):
+    div1 = Div()
+    div2 = Div()
+    tabs = Tabs(('A', div1), ('B', div2))
+
+    model = tabs.get_root(document, comm=comm)
+    tab1, tab2 = model.tabs
+    child = tab1.child
+
+    tabs[0] = ('C', tabs[0])
+
+    assert [t.title for t in model.tabs] == ['C', 'B']
+    assert model.tabs[0] is tab1
+    assert model.tabs[0].child is child
+
+
+def test_tabs_set_objects_rename_reordered(document, comm):
+    div1 = Div()
+    div2 = Div()
+    tabs = Tabs(('A', div1), ('B', div2))
+
+    model = tabs.get_root(document, comm=comm)
+    child1, child2 = [t.child for t in model.tabs]
+
+    tabs[:] = [('X', tabs[1]), ('Y', tabs[0])]
+
+    assert [t.title for t in model.tabs] == ['X', 'Y']
+    assert [t.child for t in model.tabs] == [child2, child1]
+
+
+def test_tabs_clone_clamps_active():
+    tabs = Tabs(('a', 1), ('b', 2), ('c', 3), active=2)
+    clone = tabs.clone('x')
+    assert clone.active == 0
+    assert clone.param.active.bounds == (-1, 0)
+    assert clone.get_root().active == 0
+    assert tabs.clone(('x', 1), ('y', 2)).active == 1
+    assert tabs.clone().active == 2
+
+
+def test_tabs_clone_explicit_active():
+    tabs = Tabs(('a', 1), ('b', 2), ('c', 3), active=2)
+    assert tabs.clone('x', 'y', active=1).active == 1
+    assert tabs.clone(objects=['x', 'y']).active == 1
+
+
+def test_tabs_labels_follow_mutations():
+    tabs = Tabs(('A', Div()), ('B', Div()))
+    assert tabs.labels == ('A', 'B')
+
+    tabs.append(('C', Div()))
+    tabs.insert(0, ('Z', Div()))
+    tabs.pop(1)
+    tabs.reverse()
+    assert tabs.labels == ('C', 'B', 'Z')
+
+
+def test_tabs_set_labels(document, comm):
+    tabs = Tabs(('A', Div()), ('B', Div()), active=1)
+    objects = tabs.objects
+    model = tabs.get_root(document, comm=comm)
+
+    tabs.labels = ['X', 'Y']
+
+    assert tabs.labels == ('X', 'Y')
+    assert tabs.objects == objects
+    assert tabs.active == 1
+    assert [panel.title for panel in model.tabs] == ['X', 'Y']
+
+
+def test_tabs_set_labels_length_mismatch():
+    tabs = Tabs(('A', Div()), ('B', Div()))
+    with pytest.raises(ValueError):
+        tabs.labels = ['X']
+    assert tabs.labels == ('A', 'B')

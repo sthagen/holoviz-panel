@@ -153,6 +153,13 @@ img.app-logo {
   padding: 15px 10px 5px 5px;
 }
 
+#sidebar > ul {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  height: 100%;
+}
+
 #sidebar.hidden {
   border: 0px;
   margin: 0px;
@@ -343,7 +350,9 @@ h6 {
 }
 
 .main .card-margin.stretch_both,
-.main .card-margin.stretch_height {
+.main .card-margin.scale_both,
+.main .card-margin.stretch_height,
+.main .card-margin.scale_height {
   height: calc(100% - 2em);
 }
 
@@ -373,6 +382,7 @@ fast-card {
 
 .pn-modal-content {
   display: block;
+  position: relative;
   overflow-x: auto;
 }
 

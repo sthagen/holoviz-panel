@@ -10,7 +10,7 @@ The simplest way to make authentication optional is to set the `--oauth-optional
 panel serve app.py ... --oauth-optional
 ```
 
-Panel will now let the user access all endpoints without being redirected to the authentication provider or local login page. If specific functionality in your application requires authentication you may then redirect the user to the [login endpoint](./configuration#endpoints), e.g. by default you would redirect them to `/login`. As an example let's take this app:
+Panel will now let the user access all endpoints without being redirected to the authentication provider or local login page. If specific functionality in your application requires authentication you may then redirect the user to the [login endpoint](./configuration.md#endpoints), e.g. by default you would redirect them to `/login`. As an example let's take this app:
 
 ```python
 import panel as pn
@@ -57,4 +57,12 @@ If you only want to open up specific endpoints to guest users you may also provi
 panel serve app.py admin.py ... --oauth-guest-endpoints /app
 ```
 
-This will allow users to access the `/app` endpoint as a guest but force them through the login flow if they attempt to access the `/admin` endpoint.
+This will allow users to access the `/app` endpoint as a guest, including its `/app/ws` websocket, but force them through the login flow if they attempt to access the `/admin` endpoint.
+
+An endpoint can also cover every path below it, which you opt into by ending the entry with `/*`. That matters for any asset a custom login or logout template references, because those pages are served before the user has authenticated. If your template loads something from a directory served with `--static-dirs`, list its slug:
+
+```bash
+panel serve app.py ... --oauth-guest-endpoints '/assets/*' --static-dirs assets=./assets
+```
+
+With that in place an `<img src="assets/logo.png">` in `--basic-login-template` is served to anonymous visitors instead of being redirected to the login page. The match is on path segments, so `/assets/*` does not make `/assets-private` public, and a plain `/assets` or `/assets/` entry covers neither the directory's files nor `/assets-private`: each entry of a guest endpoint list is an entry on an authentication bypass list, so wide matching has to be asked for.

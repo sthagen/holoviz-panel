@@ -138,6 +138,28 @@ def test_deckgl_append_layer(document, comm):
     assert np.array_equal(cds2.data['c'], np.array([1, 3]))
 
 
+def test_deckgl_multiple_layers_keep_source_order(document, comm):
+    first = {'id': 'first', 'data': [{'a': 1}, {'a': 2}]}
+    second = {'id': 'second', 'data': [{'a': 3}, {'a': 4}]}
+    pane = DeckGL({'layers': [
+        first, second,
+    ]})
+
+    model = pane.get_root(document, comm)
+
+    assert model.layers == [
+        {'id': 'first', 'data': 0},
+        {'id': 'second', 'data': 1},
+    ]
+
+    first['data'] = [{'a': 5}, {'a': 6}]
+    second['data'] = [{'a': 7}, {'a': 8}]
+    pane.param.trigger('object')
+
+    assert np.array_equal(model.data_sources[0].data['a'], np.array([5, 6]))
+    assert np.array_equal(model.data_sources[1].data['a'], np.array([7, 8]))
+
+
 def test_deckgl_insert_layer(document, comm):
     layer = {'data': [{'a': 1, 'b': 2}, {'a': 3, 'b': 7}]}
     pane = DeckGL({'layers': [layer]})
@@ -214,3 +236,20 @@ def test_pydeck_type_string_can_be_serialized_issue_5790(document, comm):
     model = pane.get_root(document, comm=comm)
     serializer.serialize(model)
     assert Serializer._encoders.pop(pydeck.types.String)
+
+
+@pytest.mark.parametrize('paths', [
+    [[[6.1, 46.1], [6.1, 46.2], [6.2, 46.2]]] * 4,
+    [[[6.1, 46.1], [6.2, 46.2]], [[6.3, 46.3], [6.3, 46.4], [6.4, 46.4]]],
+], ids=['equal-length', 'ragged'])
+def test_deckgl_nested_path_columns_keep_row_structure_issue_3953(document, comm, paths):
+    records = [{'coordinates': path} for path in paths]
+    pane = DeckGL({'layers': [{'@@type': 'PathLayer', 'data': records}]})
+
+    model = pane.get_root(document, comm)
+
+    column = model.data_sources[0].data['coordinates']
+    assert column.dtype == object
+    assert column.shape == (len(paths),)
+    for row, path in zip(column, paths):
+        assert np.array_equal(row, path)

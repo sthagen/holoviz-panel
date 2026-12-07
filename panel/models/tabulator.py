@@ -5,18 +5,18 @@ See http://tabulator.info/
 """
 from bokeh.core.properties import (
     Any, Bool, Dict, Either, Enum, Instance, Int, List, Nullable, String,
-    Tuple,
 )
 from bokeh.events import ModelEvent
+from bokeh.model import Model
 from bokeh.models import ColumnDataSource, LayoutDOM
-from bokeh.models.widgets.tables import TableColumn
 
 from ..config import config
 from ..io.resources import bundled_files
 from ..util import classproperty
 from .layout import HTMLBox
 
-TABULATOR_VERSION = "6.4.0"
+# tabulator.ts reaches into the Page module (setRowCount, pageSizeSelector); recheck them on upgrade.
+TABULATOR_VERSION = "6.7.1"
 
 JS_SRC = f"{config.npm_cdn}/tabulator-tables@{TABULATOR_VERSION}/dist/js/tabulator.min.js"
 MOMENT_SRC = f"{config.npm_cdn}/luxon/build/global/luxon.min.js"
@@ -107,6 +107,34 @@ for theme in TABULATOR_THEMES:
     CSS_URLS.append(f'{THEME_URL}{_theme_file}')
 
 
+class TabulatorColumn(Model):
+    """
+    Column definition for the DataTabulator model. Unlike Bokeh's
+    TableColumn the formatter and editor are plain specs, so the
+    bokeh-tables bundle is not required to render a Tabulator.
+    """
+
+    field = String(help="""
+    The name of the field mapping to a column in the data source.
+    """)
+
+    title = Nullable(String, help="""
+    The title of this column.
+    """)
+
+    width = Int(default=300, help="""
+    The width of the column, zero means it is determined automatically.
+    """)
+
+    formatter = Nullable(Any, help="""
+    Spec of a Bokeh CellFormatter or a custom CellFormatter model.
+    """)
+
+    editor = Nullable(Any, help="""
+    Spec of a Bokeh CellEditor or a custom CellEditor model.
+    """)
+
+
 class DataTabulator(HTMLBox):
     """A Bokeh Model that enables easy use of Tabulator tables
     See http://tabulator.info/
@@ -118,7 +146,7 @@ class DataTabulator(HTMLBox):
 
     configuration = Dict(String, Any)
 
-    columns = List(Instance(TableColumn), help="""
+    columns = List(Instance(TabulatorColumn), help="""
     The list of child column widgets.
     """)
 
@@ -152,7 +180,9 @@ class DataTabulator(HTMLBox):
 
     source = Instance(ColumnDataSource)
 
-    cell_styles = Dict(String, Either(String, Dict(Int, Dict(Int, List(Either(String, Tuple(String, String)))))))
+    # Validating the nested per-cell styles costs tens of milliseconds for
+    # large tables and the frontend treats the value as opaque anyway.
+    cell_styles = Dict(String, Any)
 
     pagination = Nullable(String)
 
@@ -160,7 +190,13 @@ class DataTabulator(HTMLBox):
 
     page_size = Nullable(Int)
 
+    page_size_options = List(Int)
+
     max_page = Int()
+
+    placeholder = Nullable(String)
+
+    row_count = Int(default=0)
 
     sorters = List(Dict(String, String))
 

@@ -1,5 +1,527 @@
 # Releases
 
+## Version 1.11.2
+
+Panel 1.11.2 is a security release that fixes nine issues in Panel, and we recommend that all users upgrade. If you cannot update right away to 1.9.6, 1.10.2 or 1.11.2 it is advised to disable the Jupyter panel preview extension with `jupyter server extension disable panel.io.jupyter_server_extension`. The release also tightens how the server hands out credentials: auth cookies now carry `SameSite`, `autoload.js` only includes cookies and identity headers for pages allowed to embed the app, and WSGI apps can no longer be mounted on a server with authentication enabled. It also contains a few bug fixes and a performance improvement for pages with many `ReactComponent`s.
+
+Many thanks to Claude and Anthropic Research (ANT-2026-KNCF6HP1), Bin Luo (UESTC), @NotAFlightRisk and @gistrec for reporting these issues responsibly, and to our internal security audit for the rest. Thanks also to the contributors to this release: @philippjfr, @Adithya6721 and @chetansoni1569.
+
+### 🔒 Security
+
+* Harden the Jupyter preview server extension (`panel.io.jupyter_server_extension`) against code injection and cross-site requests ([GHSA-4jp4-79rh-q63h](https://github.com/holoviz/panel/security/advisories/GHSA-4jp4-79rh-q63h))
+* Escape the `Str` pane's text before rendering it as HTML ([GHSA-fwj9-wv8q-h7x9](https://github.com/holoviz/panel/security/advisories/GHSA-fwj9-wv8q-h7x9))
+* Reject OAuth logins with an empty `state` parameter ([GHSA-3349-j265-r4mf](https://github.com/holoviz/panel/security/advisories/GHSA-3349-j265-r4mf))
+* Confine `FileSelector` to its `root_directory` ([GHSA-44cr-qc94-4g5q](https://github.com/holoviz/panel/security/advisories/GHSA-44cr-qc94-4g5q))
+* Stop `pn.state.location.sync` from loading server files named in the URL into DataFrame and Array parameters ([GHSA-f4hp-c7jm-p858](https://github.com/holoviz/panel/security/advisories/GHSA-f4hp-c7jm-p858))
+* Stop the `is_guest` cookie from replacing the logged-in identity ([GHSA-gfgq-cv3v-p4wc](https://github.com/holoviz/panel/security/advisories/GHSA-gfgq-cv3v-p4wc))
+* Bind OAuth tokens in `user_data` to the user they were issued for ([GHSA-8w8m-vpcr-jfr7](https://github.com/holoviz/panel/security/advisories/GHSA-8w8m-vpcr-jfr7))
+* Escape the error message shown when a function-served app fails ([GHSA-2qjx-pj4r-pgfg](https://github.com/holoviz/panel/security/advisories/GHSA-2qjx-pj4r-pgfg))
+* Require authentication for `/session_info`, bind sessions to the user that created them and stop client-built session tokens from setting a session's headers and cookies ([GHSA-4v47-xr5g-phqc](https://github.com/holoviz/panel/security/advisories/GHSA-4v47-xr5g-phqc))
+* Set `SameSite=Lax` and `HttpOnly` on the cookies Panel sets during authentication, and `Secure` over https, and only include cookies and credential-bearing headers in the `autoload.js` session token when the including page is same-origin or allowed by `--allow-websocket-origin` ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* Refuse to mount WSGI apps on a server with authentication enabled, since they bypass Panel's authentication ([#9194](https://github.com/holoviz/panel/pull/9194))
+* Stop the bundler from silently retrying failed downloads without TLS certificate verification ([#9176](https://github.com/holoviz/panel/pull/9176))
+* Only accept http(s) URLs and local paths in `VTKJS`, and check the `.vtkjs` extension on the URL path instead of the whole string ([#9175](https://github.com/holoviz/panel/pull/9175))
+* **Behaviour change:** A preview link opened from outside the Jupyter page, such as a link on another site, a bookmark or a typed URL, now shows a confirmation page before a kernel is started
+* **Behaviour change:** Preview paths must point to an existing file under the Jupyter server root; absolute paths and paths outside the root are rejected
+* **Behaviour change:** Only Python kernels can be selected with the `kernel` argument
+* **Behaviour change:** The WebSocket, static and component routes of the extension require Jupyter authentication
+* **Behaviour change:** Remove the unused single-notebook mode of the extension, configured with the `notebook_path` handler argument
+* **Behaviour change:** The `is_guest` cookie is now signed and only honoured on paths that allow guest access, and an unsigned one is ignored; check `pn.state.user == 'guest'` instead of reading the cookie
+* **Behaviour change:** Error messages in the server error page are rendered as plain text, `ChatFeed` and `ChatStep` show exceptions as plain-text alerts (a `ChatStep` error is added as its own pane instead of being appended to the last message), and `Alert` gains an `escape` option to render its text this way, without Markdown or math rendering
+* **Behaviour change:** `Markdown(disable_math=True)` now also stops math from being typeset in the browser
+* **Behaviour change:** `/session_info` keys sessions by a digest of the session id and, when authentication is configured, requires it and applies the `--admin-users` and `--admin-password` restrictions
+* **Behaviour change:** When authentication is configured, connecting to an existing session as a different user is rejected
+* **Behaviour change:** With unsigned session ids, a session created by the WebSocket takes its headers and cookies from the WebSocket request, so behind a load balancer without sticky sessions headers a proxy only adds to the page request are missing; use `--session-ids signed` with a shared `BOKEH_SECRET_KEY` to keep them
+* **Behaviour change:** An authenticated app embedded in an iframe on another site no longer receives its cookies, and a page not covered by `--allow-websocket-origin` gets an `autoload.js` token without the user's cookies and headers. `--allow-websocket-origin=*` no longer grants credentials; list the origins or use a pattern such as `*.example.com` ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* **Behaviour change:** With `use_xheaders`, ASGI apps behind a TLS-terminating proxy now honour `X-Forwarded-Proto`, which affects `Secure` cookies and OAuth redirect URIs ([#9197](https://github.com/holoviz/panel/pull/9197))
+* **Behaviour change:** `get_server` and `pn.serve` raise a `ValueError` when a WSGI app is mounted and authentication is configured ([#9194](https://github.com/holoviz/panel/pull/9194))
+* **Behaviour change:** `panel bundle` fails on certificate errors, for example behind a TLS-inspecting proxy, unless a CA bundle is configured with `REQUESTS_CA_BUNDLE` or `SSL_CERT_FILE` or `PANEL_BUNDLE_INSECURE=1` is set ([#9176](https://github.com/holoviz/panel/pull/9176))
+* **Behaviour change:** `VTKJS` rejects strings with a scheme other than http or https, and a local path to a missing file raises `FileNotFoundError` instead of being treated as a URL ([#9175](https://github.com/holoviz/panel/pull/9175))
+
+### ⚡ Performance
+
+* Mount `ReactComponent` roots in batches, so many roots mounting at once, such as `panel-material-ui` buttons in 1000 React Flow node views, finish in 8.0 s instead of 11.1 s ([#9187](https://github.com/holoviz/panel/pull/9187))
+
+### 🐛 Bug Fixes
+
+* Reset `Vega` point selections to an empty list instead of `None` when the spec changes, which raised a `ValueError` whenever a chart with a point selection was updated ([#9191](https://github.com/holoviz/panel/pull/9191))
+* Restore the full `Terminal` history when switching back to a terminal in dynamic `Tabs` ([#9124](https://github.com/holoviz/panel/pull/9124))
+
+### 📚 Documentation
+
+* Add tenant and identity guidance to the Azure AD authentication guide ([#9193](https://github.com/holoviz/panel/pull/9193))
+* Fix a broken Datashader dashboard link ([#9185](https://github.com/holoviz/panel/pull/9185))
+
+## Version 1.11.1
+
+Panel 1.11.1 is a patch release that restores compatibility with `panel-material-ui` versions older than 0.17, where every session of an app using `pn.ui.Page` raised a `TypeError` as soon as the app became busy. It also fixes images returned from Pyodide and PyScript cells.
+
+Many thanks to @TheoMathurin for reporting the regression, and to the contributors to this release: @philippjfr and @JoeyTan21.
+
+### 🐛 Bug Fixes
+
+* Keep parameters linked to a reference writable after `edit_readonly`, which fixes `TypeError: Read-only parameter 'busy' cannot be modified` raised by `pn.ui.Page` with `panel-material-ui` < 0.17 ([#9170](https://github.com/holoviz/panel/pull/9170))
+* Base64 encode the raw bytes returned by `_repr_png_` and `_repr_jpeg_` in `format_mime`, so a Pyodide or PyScript cell ending in a PIL image renders the image ([#9169](https://github.com/holoviz/panel/pull/9169))
+
+## Version 1.11.0
+
+Panel 1.11.0 is a release about speed and about working with any DataFrame library. `Tabulator`, the `DataFrame` widget, `Perspective` and `Vizzu` now accept Polars, PyArrow and any other eager DataFrame supported by Narwhals without converting it to pandas, and pandas is no longer a required dependency of Panel.
+
+Served apps are noticeably faster. Pages load far less JavaScript and CSS (a `FastListTemplate` page drops from 5.8 MB to about 3 MB of resources, or 0.8 MB on the wire now that responses are gzipped) and Panel's static files are cached by the browser. Building a session, constructing components, rendering `panel-material-ui` components, mutating large layouts and processing browser events all cost substantially less, and the browser to Python to browser round trip is roughly half what it was. `Tabulator` now updates the table in the browser incrementally on `stream`, `patch` and selection changes instead of rebuilding it, `pn.cache` hits are more than ten times cheaper, and Documents that are cleaned up without a session no longer leak.
+
+The release also contains a large number of bug fixes, many of them for long-standing issues. It restores live updates from long running synchronous callbacks, fixes races on the document lock in threaded apps, makes notebooks sync every change of a message and stop echoing Python changes back, makes OAuth and login redirects work behind a reverse proxy or with `--prefix`, and contains fixes for `Tabulator`, `Plotly`, `FloatPanel`, `Tabs`, `ReactiveHTML`, the `Param` pane, the classic templates and serving apps with non-ASCII names. It also fixes `pn.serve(threaded=True)` scripts that stopped working in 1.10.0, adds compatibility with Bokeh 3.10.2 and Tornado 6.7 and closes an open redirect in the login flow.
+
+A few changes may affect you after upgrading. `pip install panel` no longer installs pandas; install `panel[recommended]` or pandas itself if your app or the admin dashboard needs it. Frontend changes are now debounced for 20 ms instead of 50 ms, and served responses are gzipped by default (`pn.serve(..., compress=False)` turns this off). The default OAuth redirect URI now includes `--prefix` and, with `--use-xheaders`, follows the `X-Forwarded-Host` and `X-Forwarded-Prefix` headers, so you may have to register the new URI with your provider or pass the old one with `--oauth-redirect-uri`. With `resources='server'`, a lazily loaded file that fails to load from Panel's `static/extensions/` routes is now retried from the CDN. Hierarchical `Tabulator` group rows for index levels without an entry in `aggregators` are now left blank instead of showing a sum; pass `aggregators` explicitly (e.g. `aggregators={'col': 'sum'}`) to keep the sums. `ReactiveHTML` children declared as `'literal'` in `_child_config` are now rendered as (sanitized) HTML markup, where previously only their text content was shown. `pn.serve(..., start=False)` and `get_server(start=False)` no longer install Panel's SIGINT handler. Smaller changes are marked as behaviour changes in the entries below.
+
+Many thanks to @fizzbeom and @morgan-coded for responsibly reporting the security issues fixed in this release, and to the contributors to this release: @philippjfr, @hoxbro, @maximlt, @aarab-malik, @AaryanRS, @benjibunbun, @Cherith1222, @chiruu12, @Jojoussef, @SAMARTHJAISWAL, @Web4everyone32, @YashAnand69, @Adithya6721, @Adititodekar, @ahuang11, @Alpenj, @compiler-segfault, @danishkumar26, @JoeyTan21, @Kkkakania, @MarcSkovMadsen, @mmporong, @mvanhorn, @nightcityblade, @nojaf, @prabhushreyas, @ryandesign, @SuMayaBee, @sushan5140 and @tmichela.
+
+### 🚀 Features
+
+* Accept Polars, PyArrow and any other eager DataFrame supported by Narwhals in `Tabulator`, the `DataFrame` widget, `Perspective` and `Vizzu` without converting it to pandas. Filtering, sorting, remote pagination, selection, edits, `stream()` and `patch()` all work on these frames, with rows addressed by position since they have no index, and PyArrow tables keep `large_string` and other large column types when they are edited, patched or streamed into ([#8841](https://github.com/holoviz/panel/pull/8841), [#9086](https://github.com/holoviz/panel/pull/9086))
+
+### ✨ Enhancements
+
+* Accept positional arguments to the cached function in `pn.state.as_cached` ([#9123](https://github.com/holoviz/panel/pull/9123))
+* Show a default `Filter by <column>...` placeholder in `Tabulator` header filters ([#8452](https://github.com/holoviz/panel/pull/8452))
+* Add a `widget_placeholder` parameter to `ChatInterface` that sets, and later updates, the placeholder of its default input widget ([#9040](https://github.com/holoviz/panel/pull/9040))
+* Add `max_completions` to `AutocompleteInput` to limit the number of suggestions shown ([#9031](https://github.com/holoviz/panel/pull/9031))
+* Let `save` export PNGs with Bokeh's Playwright backend, selected with the new `backend` argument (e.g. `.save('x.png', backend='playwright')`) or `BOKEH_EXPORT_BACKEND`, and apply Panel's page template and idle wait to screenshots again on Bokeh 3.10 ([#8918](https://github.com/holoviz/panel/pull/8918))
+* Add a `compress` option to `pn.serve` and `get_server` (default `True`) to turn off response compression, for example behind a proxy that already compresses ([#9058](https://github.com/holoviz/panel/pull/9058))
+* Let `--oauth-guest-endpoints` entries ending in `/*` or `/` cover the paths below them, so e.g. a branded login page can load its logo from `--static-dirs`; plain entries now match the path without the query string but still do not cover sub-paths ([#9033](https://github.com/holoviz/panel/pull/9033))
+* Log a one-time warning per app when the Bokeh session token approaches the 8 KB request header limit of common proxies, which otherwise fails with an unexplained "Could not open websocket" ([#8638](https://github.com/holoviz/panel/pull/8638))
+* Load the `TextEditor` (Quill) resources from the CDN configured with `PANEL_NPM_CDN` instead of always from jsDelivr ([#7826](https://github.com/holoviz/panel/pull/7826))
+* Add `keyboard_accessible` and `soft_wrap` parameters to `CodeEditor`, so keyboard users can move focus out of the editor and long lines can wrap ([#9120](https://github.com/holoviz/panel/pull/9120))
+* Add a `markers` parameter to `CodeEditor` to highlight lines, and style its read-only tooltip ([#9139](https://github.com/holoviz/panel/pull/9139))
+
+### ⚡ Performance
+
+This release removes much of the fixed cost of serving a Panel app, from the bytes a page loads to the work done per session, per component and per event. The numbers below are the ones measured in each pull request.
+
+* Load fewer resources per page and serve them compressed and cached. MathJax is only loaded on pages that contain math, template resources are no longer loaded twice, responses are gzipped, static files are compressed once and versioned resources get long-lived cache headers. A `FastListTemplate` page went from 5831 KB to 3143 KB of local resources, 830 KB on the wire ([#9058](https://github.com/holoviz/panel/pull/9058))
+* Cache the per-request resource bookkeeping, apply a template's design once and stop streaming log records into the admin dashboard when nobody is looking; generating the page for a 200-widget app went from 16.1 ms to 1.3 ms ([#9068](https://github.com/holoviz/panel/pull/9068))
+* Speed up Bokeh model creation in `server_doc`; a `Column` of 200 widgets went from 173 ms to 104 ms ([#9064](https://github.com/holoviz/panel/pull/9064))
+* Cut the cost of constructing Panel components and of `pn.panel` dispatch; a `Column` of 20 sliders is 47% cheaper to create and `pn.panel('text')` 42% cheaper ([#9069](https://github.com/holoviz/panel/pull/9069))
+* Make `JSComponent` and `ReactComponent`, and with them every `panel-material-ui` component, cheap to render and update; `server_doc` of a `ui.Column` of 200 widgets went from 534 ms to 335 ms and appending to a `ui.Column(2000)` from 167 ms to 13.7 ms ([#9067](https://github.com/holoviz/panel/pull/9067), [#9099](https://github.com/holoviz/panel/pull/9099))
+* Further reduce the cost of creating `ReactiveESM` models, such as those of `panel-material-ui` components, by dropping default-valued properties when constructing the model and its DataModel, narrowing the reference scan of DataModel properties, registering event callbacks without a per-callback signature inspection and reusing the Document's shared stylesheets instead of building a throwaway per component; `server_doc` of a `ui.Column` of 200 components went from 124 ms to 86 ms with an unchanged serialized Document ([#9095](https://github.com/holoviz/panel/pull/9095))
+* Send a compiled inline ESM bundle once per document instead of once per component, so ten `panel-material-ui` buttons in a notebook or exported HTML file go from 15 MB to 1.7 MB ([#9104](https://github.com/holoviz/panel/pull/9104))
+* Make mutations of large layouts cheap; appending to a `Column` with 2000 children went from 89.1 ms to 10.9 ms ([#9057](https://github.com/holoviz/panel/pull/9057))
+* Share the loading indicator CSS across all models on a Document instead of sending a copy per model, shrinking the initial document of a `Column` of 200 widgets from 126.7 KB to 74.5 KB (-41%) ([#9056](https://github.com/holoviz/panel/pull/9056))
+* **Behaviour change:** Cut the per-event overhead in the server and notebook update paths and lower the default debounce of frontend changes from 50 ms to 20 ms; the browser to Python to browser round trip on the benchmark app dropped from a median of ~64 ms to ~34 ms. `pn.reactive.Syncable._debounce` can still be raised globally or per component ([#9066](https://github.com/holoviz/panel/pull/9066))
+* Batch model updates scheduled from worker threads into one message and combine held events in linear time; a 1 ms periodic callback with `PANEL_NUM_THREADS=4` went from 299–390 to 603–682 ticks/s, and setting `TextInput.value` sends one message instead of two ([#9070](https://github.com/holoviz/panel/pull/9070))
+* Process events that arrive while changes are still pending on a worker thread with the document lock, so a synchronous callback no longer blocks the event loop and its updates reach the browser while it runs ([#9075](https://github.com/holoviz/panel/pull/9075))
+* Avoid redundant work on `Vega`, `HTML`, `Markdown` and `Plotly` pane updates: Vega data updates no longer re-embed the chart (mean latency 46.5 ms -> 22 ms), streaming 200 chunks containing math into `Markdown` went from 3665 ms to 465 ms of JS time, and a Plotly layout change made in the browser from 269 ms to 6 ms ([#9061](https://github.com/holoviz/panel/pull/9061))
+* Update `Tabulator` incrementally in the browser on `stream`, `patch` and selection instead of rebuilding the table; a one-cell `patch` on 10k rows went from 15.3 ms to 0.4 ms of JS handler time ([#9065](https://github.com/holoviz/panel/pull/9065))
+* Cut the Python-side cost of `Tabulator` updates on large tables; on 200k rows a remote pagination page change went from 13.9 ms to 1.2 ms and a one-cell `patch()` with a sorter active from 27.6 ms and a 6.3 MB message to 2.1 ms and a 1 KB message. Also fixes `patch()` with remote pagination ([#9071](https://github.com/holoviz/panel/pull/9071))
+* Stop rebuilding every `Tabulator` column on each edit when column names are not strings (e.g. years after a pivot), which also closed the editor when tabbing to the next cell ([#9054](https://github.com/holoviz/panel/pull/9054))
+* **Behaviour change:** Reduce `pn.cache` per-call overhead (a hit on `f(1)` went from 22.5 µs to 1.4 µs), give decorations with different settings separate caches and let an exact type in `hash_funcs` take precedence over the defaults. Hashes of flat containers change, so existing `to_disk=True` caches are recomputed once ([#9063](https://github.com/holoviz/panel/pull/9063))
+* Release Documents cleaned up without a session (liveness checks, warm-up, the ASGI server) and cut references from models to their Document when it is destroyed, so they no longer stay alive forever ([#9059](https://github.com/holoviz/panel/pull/9059))
+* Only unlock the parameters that are actually readonly or constant when syncing a widget value, instead of toggling every parameter of the widget; setting a value from Python is 2.9× faster for a classic `IntSlider` and 1.7× for `pn.ui.IntSlider`, and a value change from the browser about 1.9× faster. Also stops a constant parameter from staying writable on an instance after it was set inside `edit_readonly` ([#9158](https://github.com/holoviz/panel/pull/9158))
+* Read the sizing properties of a layout's children without Bokeh's theme lookup, making the sizing inference on each layout change about 2.7× cheaper ([#9160](https://github.com/holoviz/panel/pull/9160))
+* Skip the full-tree preprocessing walks on layout changes that do not add the components they handle (HoloViews, ECharts, param methods); appending to a `Column` of 500 items is 13 to 14% faster ([#9162](https://github.com/holoviz/panel/pull/9162))
+
+### 🔒 Security
+
+* Reject `next_url` values such as `///evil.com` or ones containing control characters, which browsers resolve to another site, in the basic auth and OAuth login redirects ([#8938](https://github.com/holoviz/panel/pull/8938))
+* Stop importing the module named in `/components/` resource URLs, which let any client, including when authentication is enabled, make the server import installed modules and shut it down with a single request ([GHSA-wfhv-r23p-8x9w](https://github.com/holoviz/panel/security/advisories/GHSA-wfhv-r23p-8x9w))
+* Apply `authorize_callback` to `autoload.js` and websocket connections, which previously let a logged-in user open a session of an app they were denied access to ([GHSA-9cgh-cwhr-4rhg](https://github.com/holoviz/panel/security/advisories/GHSA-9cgh-cwhr-4rhg), [#9152](https://github.com/holoviz/panel/pull/9152))
+* Stop `FileSelector` from navigating into sibling directories whose name starts with the name of `root_directory`, such as `/app/data2` for a root of `/app/data` ([#9149](https://github.com/holoviz/panel/pull/9149))
+
+### 🐛 Bug Fixes
+
+* Send updates made inside a long running synchronous callback to the browser while it runs instead of only once it returns, so e.g. a loading spinner toggled in the callback shows again, on Tornado as well as the ASGI servers ([#8937](https://github.com/holoviz/panel/pull/8937), [#9082](https://github.com/holoviz/panel/pull/9082))
+* Only treat the document lock as held by the thread that acquired it, fixing `RuntimeError: _pending_writes should be non-None` and concurrent document writes in threaded apps (`--num-threads`), including on free-threaded Python 3.14, and only let the lock owner write updates directly from a worker thread ([#9008](https://github.com/holoviz/panel/pull/9008), [#9009](https://github.com/holoviz/panel/pull/9009), [#9024](https://github.com/holoviz/panel/pull/9024))
+* Keep a script that ends right after `pn.serve(..., threaded=True)` serving, which since 1.10.0 answered every request with a 500 error ([#9073](https://github.com/holoviz/panel/pull/9073))
+* Fix several timing issues: Plotly clicks and hovers right after render being dropped, quick `Tabs` switches leaving broken views, timers scheduled from worker threads firing late, a `Tabulator` scroll right after render being reset, `PeriodicCallback.start()` busy looping, and threaded servers leaking sockets on Windows ([#8869](https://github.com/holoviz/panel/pull/8869))
+* Sync every property change of a message sent from the browser in notebooks, where only the first one reached Python, so e.g. `pn.state.browser_info` and `FileInput` `filename` and `mime_type` are populated ([#9045](https://github.com/holoviz/panel/pull/9045))
+* Stop notebooks from echoing changes made in Python back to Python, which caused `BokehUserWarning: reference already known` warnings ([#9055](https://github.com/holoviz/panel/pull/9055))
+* Stop sending a change made in the browser back to that browser when it arrives while the Document is held, e.g. by a callback running on a worker thread, which on high-latency deployments reset text inputs to stale text and lost the characters typed since ([#9101](https://github.com/holoviz/panel/pull/9101))
+* Write changes from unlocked callbacks, such as an async task streaming into a chat message, after the changes of a callback holding the document lock when they refer to models that callback has not sent yet, instead of writing them first so the browser dropped them with `reference ... isn't known`; unrelated changes are still written immediately ([#9105](https://github.com/holoviz/panel/pull/9105), [#9107](https://github.com/holoviz/panel/pull/9107))
+* Write the changes of a locked callback that are handed to Bokeh, e.g. when a `hold()` block exits while the socket is busy, as one message instead of one per change, so the browser no longer renders them in steps ([#9106](https://github.com/holoviz/panel/pull/9106))
+* Keep every view of a notebook output responsive when the output is shown more than once, e.g. with JupyterLab's "Create New View for Cell Output" ([#9062](https://github.com/holoviz/panel/pull/9062))
+* Fix `MultipleInstanceError` from `Kernel.instance()` (e.g. in ipyleaflet) after loading the `ipywidgets` extension, while still resolving the per-session kernel when serving ipywidgets from a notebook or the Jupyter preview, and render the first ipywidget of a served app reliably ([#8949](https://github.com/holoviz/panel/pull/8949), [#9025](https://github.com/holoviz/panel/pull/9025), [#9074](https://github.com/holoviz/panel/pull/9074))
+* **Behaviour change:** Make OAuth and login redirects work behind a reverse proxy or with `--prefix` without `--oauth-redirect-uri`, honouring `X-Forwarded-Host` and `X-Forwarded-Prefix` with `--use-xheaders`. The default OAuth redirect URI now includes `--prefix` and follows those headers, so re-register it with your provider or pass `--oauth-redirect-uri` ([#9072](https://github.com/holoviz/panel/pull/9072), building on [#8211](https://github.com/holoviz/panel/pull/8211) by @TheoMathurin)
+* **Behaviour change:** Leave hierarchical `Tabulator` group rows blank for index levels without an aggregator instead of summing every column (and concatenating strings). Pass `aggregators` explicitly, e.g. `aggregators={'grp': 'sum'}`, to keep the previous sums ([#9004](https://github.com/holoviz/panel/pull/9004), [#9011](https://github.com/holoviz/panel/pull/9011))
+* Fix `Tabulator.stream` on a table whose index is a `DatetimeIndex` or another non-numeric index, preserving the streamed index labels so repeated streams and subsequent patches work ([#8858](https://github.com/holoviz/panel/pull/8858), [#9023](https://github.com/holoviz/panel/pull/9023))
+* Convert `datetime`, `pd.Timestamp` and `np.datetime64` values in `Tabulator.patch`, which previously raised or wrote the wrong value ([#9000](https://github.com/holoviz/panel/pull/9000))
+* Support clearing a cell in a nullable integer (`Int64`) `Tabulator` column, which now stores `<NA>` and keeps the dtype ([#8994](https://github.com/holoviz/panel/pull/8994))
+* Re-fit `Tabulator` columns with a `fit_data` layout after a cell edit or a new `value`, so longer content no longer clips; columns the user resized keep their width ([#8968](https://github.com/holoviz/panel/pull/8968))
+* Let a `Tabulator` date header filter with `func='like'` match the timestamp text instead of raising, with remote pagination and in `current_view` ([#8857](https://github.com/holoviz/panel/pull/8857))
+* Apply `Tabulator.style` cell styles to the right column when `groups` are set ([#8966](https://github.com/holoviz/panel/pull/8966))
+* **Behaviour change:** Ignore the `width` that a pandas `Styler` (e.g. `Styler.bar`) sets on `Tabulator` cells, which made the column wider than its header; use `Tabulator.widths` to size columns ([#8988](https://github.com/holoviz/panel/pull/8988))
+* Stop highlighting rows on hover when `Tabulator` has `selectable=False` ([#8955](https://github.com/holoviz/panel/pull/8955))
+* Support `Tabulator.jscallback(selection=...)` and raise a clear error when a `jscallback` targets a parameter that only exists in Python ([#8953](https://github.com/holoviz/panel/pull/8953))
+* Stop a `Tabulator` in an inactive tab from keeping the browser's main thread busy ([#8936](https://github.com/holoviz/panel/pull/8936))
+* Fix `Perspective.stream()` duplicating rows in the browser, make dict patches to `Perspective` update `.object`, and stop truncating edited Polars string values ([#8841](https://github.com/holoviz/panel/pull/8841))
+* Keep datetime axes of a `Plotly` pane as dates after `update_traces` or `batch_update` ([#8952](https://github.com/holoviz/panel/pull/8952))
+* Fix the serialization error that dropped `Plotly` updates made inside `fig.batch_update()` ([#8943](https://github.com/holoviz/panel/pull/8943))
+* Include multicategory `x` values and heatmap and image `pointNumber`/`pointIndex` in `Plotly` click, hover and selection data ([#8954](https://github.com/holoviz/panel/pull/8954))
+* Play animated `Plotly` figures by keeping their frames, also when the figure is given as a dict ([#9043](https://github.com/holoviz/panel/pull/9043))
+* **Behaviour change:** Render `Matplotlib` PNGs at twice the `dpi` when `high_dpi=True` (the default), as before Panel 1.0, so they are sharp on high-DPI screens at the same displayed size; PNGs are about 2-3x larger and `high_dpi=False` restores the previous output ([#9047](https://github.com/holoviz/panel/pull/9047))
+* Render Matplotlib plots in a `HoloViews` pane, e.g. of a `HoloMap` or `DynamicMap`, at the DPI of the HoloViews renderer, so they are no longer twice the size of the same plot rendered by HoloViews directly ([#9049](https://github.com/holoviz/panel/pull/9049))
+* **Behaviour change:** Apply the `theme` of a `Bokeh` pane in served apps, notebooks and saved files by setting it on the document, as `HoloViews.theme` does, so it now applies to the whole document ([#8996](https://github.com/holoviz/panel/pull/8996))
+* Style `Segment` glyphs, such as box plot whiskers, in the dark Bokeh themes so they are visible ([#8980](https://github.com/holoviz/panel/pull/8980))
+* Load the full KaTeX stylesheet and bundle its fonts for the `LaTeX` pane, so constructs such as `\hline` render correctly ([#8965](https://github.com/holoviz/panel/pull/8965))
+* Stop the `Markdown` pane from parsing `*` inside `$$...$$` math as emphasis, including while streaming ([#8970](https://github.com/holoviz/panel/pull/8970), [#9014](https://github.com/holoviz/panel/pull/9014))
+* Stop an `HTML` or `Markdown` pane from throwing when its visibility changes before it is rendered, e.g. inside a collapsed `panel-material-ui` `Card` ([#9051](https://github.com/holoviz/panel/pull/9051))
+* Support Altair's `vegafusion` data transformer in the `Vega` pane ([#8939](https://github.com/holoviz/panel/pull/8939))
+* Render local PDF data in the `PDF` pane with `embed=False` in Chromium ([#8995](https://github.com/holoviz/panel/pull/8995))
+* Keep the per-row structure of nested columns, such as `PathLayer` paths, in `DeckGL` data ([#8982](https://github.com/holoviz/panel/pull/8982))
+* Generate Material UI widgets in `pn.ui.HoloViews`, and design-specific widgets in `pn.pane.HoloViews`, as intended ([#8976](https://github.com/holoviz/panel/pull/8976))
+* Keep one `HoloViews` slider option per `HoloMap` key when formatted labels collide, so every frame can be selected ([#8984](https://github.com/holoviz/panel/pull/8984))
+* Accept `pn.ui` layouts for `HoloViews.widget_layout` and `ChatReactionIcons.default_layout` ([#8932](https://github.com/holoviz/panel/pull/8932))
+* Allow non-string values in `AutocompleteInput` with `restrict=False` ([#8909](https://github.com/holoviz/panel/pull/8909))
+* Allow setting the `value` of `TextInput`, `TextAreaInput` and `PasswordInput` to `None` ([#8917](https://github.com/holoviz/panel/pull/8917))
+* Show the default colour (`#000000`) when the `value` of a `ColorPicker` is set to `None`, instead of raising a validation error ([#9098](https://github.com/holoviz/panel/pull/9098))
+* Allow `fixed_start` or `fixed_end` to be `None` on editable sliders, e.g. when generated by `pn.Param` for a parameter with one open bound, instead of raising a `TypeError` ([#9103](https://github.com/holoviz/panel/pull/9103))
+* Select the right option in a `Select` with `groups` when the same label appears in several groups ([#8956](https://github.com/holoviz/panel/pull/8956))
+* Select the right option when a `Select` synced to the URL has numeric-looking options such as `'02'` ([#8960](https://github.com/holoviz/panel/pull/8960))
+* Fix validation of `DatetimeInput` when only `start` or `end` is set ([#8910](https://github.com/holoviz/panel/pull/8910))
+* Show a rounded value (e.g. `0.1` instead of `0.10000000001`) in the `EditableFloatSlider` textbox when no `format` is given, and apply later `format` and `step` changes to it ([#8990](https://github.com/holoviz/panel/pull/8990))
+* **Behaviour change:** Round `interact` slider defaults that fall between steps to the nearest step instead of flooring them, so `(0, 4, 0.5, 1.3)` now starts at `1.5` ([#8947](https://github.com/holoviz/panel/pull/8947), [#9013](https://github.com/holoviz/panel/pull/9013))
+* Render a `None` value in `LinearGauge` like `nan` instead of raising a `TypeError` ([#9039](https://github.com/holoviz/panel/pull/9039))
+* Size the animated stripes of an active `Progress` bar to its height ([#8981](https://github.com/holoviz/panel/pull/8981))
+* Respect `max_width` and `max_height` when sizing the `Dial` ([#8958](https://github.com/holoviz/panel/pull/8958))
+* Accept any `os.PathLike`, such as an `os.DirEntry` from `os.scandir`, as the `file` of a `FileDownload` ([#9090](https://github.com/holoviz/panel/pull/9090))
+* Render bounded `param.DateRange` and `param.CalendarDateRange` parameters without a default in `Param` instead of failing to load the page ([#8859](https://github.com/holoviz/panel/pull/8859))
+* Use an input widget for bounded `param.Number` and `param.Integer` parameters whose value is `None`, which previously failed to render ([#8983](https://github.com/holoviz/panel/pull/8983))
+* Fix updating the `objects` of a `param.Selector` holding `Parameterized` instances in `Param` ([#8985](https://github.com/holoviz/panel/pull/8985))
+* **Behaviour change:** `Widget.from_param` no longer wraps selectors of `Parameterized` objects in a `Row` with an expand toggle; pass `expand_button=True` to opt back in ([#8991](https://github.com/holoviz/panel/pull/8991))
+* Hide a single unpacked `Param` widget when its parameter's `precedence` drops below the display threshold ([#8992](https://github.com/holoviz/panel/pull/8992))
+* Update the tab title when a `Tabs` entry is renamed but keeps the same pane ([#8944](https://github.com/holoviz/panel/pull/8944))
+* Support param references for `objects` in `Tabs`, `Accordion` and `FloatPanel` ([#8997](https://github.com/holoviz/panel/pull/8997))
+* Retain parameters such as `closable` and `tabs_location` when cloning `Tabs` and `Accordion`, clamping `active` to the new objects ([#8999](https://github.com/holoviz/panel/pull/8999), [#9012](https://github.com/holoviz/panel/pull/9012))
+* Fix `clone` for components whose read-only parameters were edited with `param.edit_constant` ([#8948](https://github.com/holoviz/panel/pull/8948))
+* Size a `FloatPanel` with `contained=False` to its content, while respecting a height set through `config={'panelSize': ...}` ([#8987](https://github.com/holoviz/panel/pull/8987), [#9015](https://github.com/holoviz/panel/pull/9015))
+* Make `FloatPanel` children with stretching sizing modes fill the panel height ([#9001](https://github.com/holoviz/panel/pull/9001))
+* Let a `pn.ui.Modal` grow to fit wide content and apply an explicit `width` to the dialog ([#9030](https://github.com/holoviz/panel/pull/9030))
+* Let `VSpacer` fill the sidebar height in the Fast, Vanilla, React and Bootstrap templates ([#8971](https://github.com/holoviz/panel/pull/8971))
+* Paint plots placed in the modal of the Fast templates in Chromium ([#8972](https://github.com/holoviz/panel/pull/8972))
+* Size `scale_both` and `scale_height` content, such as responsive HoloViews plots with an `aspect`, in the Fast template ([#8993](https://github.com/holoviz/panel/pull/8993))
+* Use the accent colour for the active Bokeh toolbar tool in the Fast templates ([#9002](https://github.com/holoviz/panel/pull/9002))
+* Show the slides when `SlidesTemplate` has `main_max_width` set ([#8978](https://github.com/holoviz/panel/pull/8978))
+* Show the configured disconnect and ready notifications for templates built outside a session, e.g. before `template.show()` ([#8942](https://github.com/holoviz/panel/pull/8942))
+* **Behaviour change:** Fix `ReactiveHTML` components with `'literal'` children failing to render the page, and render literal children as (sanitized) HTML markup rather than only their text content ([#8989](https://github.com/holoviz/panel/pull/8989))
+* Detect `++` and `--` assignments to `data.*` in `ReactiveHTML` scripts and no longer mistake comparisons for assignments ([#8998](https://github.com/holoviz/panel/pull/8998))
+* Report the correct `event.node` for `ReactiveHTML` callbacks shared between several nodes ([#8962](https://github.com/holoviz/panel/pull/8962))
+* Stop a child from disappearing from `pn.ui` layouts when children are swapped in `ReactComponent` ([#8935](https://github.com/holoviz/panel/pull/8935))
+* **Behaviour change:** Stop `model.useState` in `ReactComponent` from writing a stale value back over a newer model change, which could e.g. leave a widget stuck loading after `loading = True` followed by `loading = False`. `setValue` now writes to the model synchronously, so a value set through it reaches the server before a `send_msg` sent in the same handler ([#9100](https://github.com/holoviz/panel/pull/9100))
+* Set up `jslink` and `jscallback` links on children added to a `JSComponent` or `ReactComponent` layout, e.g. with `pn.ui.Column.extend` ([#9028](https://github.com/holoviz/panel/pull/9028))
+* Fix `JSComponent` and `ReactComponent` views that are re-rendered or removed before they mount, which could abort the layout of the whole page (e.g. with `Cannot read properties of undefined (reading 'top_panel')` for a Bokeh figure) or leave every component rendered afterwards blank ([#9081](https://github.com/holoviz/panel/pull/9081))
+* Warn instead of raising when `.controls()` cannot link a parameter to a missing model property ([#8979](https://github.com/holoviz/panel/pull/8979))
+* **Behaviour change:** Keep the loading indicator of an async `ParamFunction` or `ParamMethod` on until the function completes ([#8946](https://github.com/holoviz/panel/pull/8946))
+* **Behaviour change:** Only inherit `Pipeline` stage values from stages on the current route, so values from abandoned branches no longer leak into a stage ([#8986](https://github.com/holoviz/panel/pull/8986))
+* Serve applications whose name or route contains non-ASCII characters, and show their decoded names on the index page ([#8950](https://github.com/holoviz/panel/pull/8950), [#9017](https://github.com/holoviz/panel/pull/9017))
+* Honor `pn.config.admin_endpoint` and `PANEL_ADMIN_ENDPOINT` ([#8945](https://github.com/holoviz/panel/pull/8945))
+* Open a single browser tab when serving with `num_procs > 1` and `show=True` ([#8963](https://github.com/holoviz/panel/pull/8963))
+* Mount WSGI apps such as Flask at their route and `prefix` so their routes resolve ([#8967](https://github.com/holoviz/panel/pull/8967))
+* Change the ETag of a file served with `--static-dirs` when the file is rewritten, so browsers no longer keep a stale copy until a hard reload ([#8961](https://github.com/holoviz/panel/pull/8961))
+* Read and write user files such as `--setup` scripts, auth templates, `panel convert` output and `panel compile` projects as UTF-8, fixing non-ASCII text on Windows ([#9036](https://github.com/holoviz/panel/pull/9036))
+* **Behaviour change:** Only install Panel's SIGINT handler in `get_server` and `pn.serve` when `start=True`; applications that start the event loop themselves should handle SIGINT ([#9003](https://github.com/holoviz/panel/pull/9003))
+* Reload the page when `pn.state.location.reload = True` is set while building the app, and no longer reload when it is set to `False` ([#8964](https://github.com/holoviz/panel/pull/8964))
+* Give `pn.state.session_info` watchers distinct old and new values and make concurrent updates safe ([#8957](https://github.com/holoviz/panel/pull/8957), [#9016](https://github.com/holoviz/panel/pull/9016))
+* Run `Terminal` subprocesses with `exec` so the server's exit handlers no longer run in the forked child ([#8940](https://github.com/holoviz/panel/pull/8940))
+* Inline component stylesheets, e.g. for `Tabulator`, when saving with `resources='inline'` ([#8969](https://github.com/holoviz/panel/pull/8969))
+* **Behaviour change:** Load lazily loaded component resources on hosts that rewrite or do not serve Panel's `static/extensions/` routes, such as Shiny. A library the host already loaded under a rewritten URL is recognised instead of fetched again, a failed resource request is retried once from the CDN instead of hanging, and ESM components always carry the es-module-shims URL. With `resources='server'`, a page now makes a request to the configured CDN when a `static/extensions/` request fails; a working server never does, and an air-gapped one sees that request fail as well ([#9020](https://github.com/holoviz/panel/pull/9020))
+* Only merge embedded widgets that share a label when their type and options also match ([#8974](https://github.com/holoviz/panel/pull/8974))
+* Fix `pn.cache` returning the result for a different float with the same hash, such as `-1.0` for `-2.0` ([#8922](https://github.com/holoviz/panel/pull/8922))
+* Avoid a `RecursionError` when passing self-referential containers to a `pn.cache` function ([#8923](https://github.com/holoviz/panel/pull/8923))
+* Fix typos in `panel compile` messages ([#8880](https://github.com/holoviz/panel/pull/8880))
+* Drop held changes to models the client has not been sent yet, which made the browser reject the whole patch with `reference ... isn't known` ([#8906](https://github.com/holoviz/panel/pull/8906), [#9155](https://github.com/holoviz/panel/pull/9155))
+* Resize the container of ESM components, including the `panel-material-ui` ones, when their size changes after they rendered ([#9108](https://github.com/holoviz/panel/pull/9108))
+* Resolve relative stylesheet urls against the route a session is on, so apps on nested routes load all their stylesheets ([#9109](https://github.com/holoviz/panel/pull/9109))
+* Fix serving a Bokeh figure under a global template, which failed with `unexpected attribute 'design' to figure` ([#9110](https://github.com/holoviz/panel/pull/9110))
+* Stream into a paginated `Tabulator` without "Scroll Error - Row not visible" errors or stale pages ([#9111](https://github.com/holoviz/panel/pull/9111))
+* Stop a `hold()` running on the event loop from leaving the Document in `collect` mode when a callback on a worker thread released the same hold ([#9117](https://github.com/holoviz/panel/pull/9117))
+* Stop a `hold()` released before the session loaded from writing the held Python changes back into their parameters ([#9126](https://github.com/holoviz/panel/pull/9126))
+* Render Bokeh figures with a `SizeBar` annotation inside React based layouts such as the `panel-material-ui` ones ([#9119](https://github.com/holoviz/panel/pull/9119))
+* Keep apps converted with `panel convert` working when the CDN does not have the wheel of the locally installed Bokeh version ([#9121](https://github.com/holoviz/panel/pull/9121))
+* Keep the basemap of a `DeckGL` pane with a Carto `mapStyle` aligned with the deck.gl layers when the pane is created and when its `initialViewState` changes ([#9122](https://github.com/holoviz/panel/pull/9122), [#9129](https://github.com/holoviz/panel/pull/9129))
+* Fix a race in `CodeEditor` with `on_keyup=True` where a stale `value_input` could overwrite a newer one ([#9127](https://github.com/holoviz/panel/pull/9127))
+* Fire `Tabulator.on_edit` callbacks when the edit event arrives after the data patch ([#9128](https://github.com/holoviz/panel/pull/9128))
+* Allow creating a `DatetimeRangeInput` without a `value` and without both `start` and `end` ([#9132](https://github.com/holoviz/panel/pull/9132))
+* Keep an explicitly set `min_width` or `min_height` on a layout instead of replacing it with one inferred from its children ([#9133](https://github.com/holoviz/panel/pull/9133))
+* Hash `datetime.time` and `datetime.timedelta` arguments by value in `pn.cache`, which could return the result for a different argument ([#9137](https://github.com/holoviz/panel/pull/9137))
+* Resize a container-sized `Vega` chart whenever its container changes size ([#9138](https://github.com/holoviz/panel/pull/9138))
+* Keep other query parameters unchanged when updating the URL query, so e.g. `02134` no longer becomes `2134` ([#9141](https://github.com/holoviz/panel/pull/9141))
+* Select the matching option when a `Select` is created with a `None` value ([#9143](https://github.com/holoviz/panel/pull/9143))
+* Keep tuple values when editing the value input generated for a range parameter, e.g. by `RangeSlider.controls(jslink=True)`, which raised a `ValueError` ([#9135](https://github.com/holoviz/panel/pull/9135))
+* Apply changes that reach a view before it has rendered, e.g. the child of a React component that is not mounted, instead of aborting the rest of the patch, and apply Plotly relayouts and restyles sent before the plot rendered once it does ([#9154](https://github.com/holoviz/panel/pull/9154), [#9156](https://github.com/holoviz/panel/pull/9156))
+* Allow defining a custom component with a pandas `param.DataFrame` default without polars installed ([#9157](https://github.com/holoviz/panel/pull/9157))
+* Apply `disabled_options` to options inside groups of a `Select` ([#9165](https://github.com/holoviz/panel/pull/9165))
+
+### ⚙️ Compatibility
+
+* **Behaviour change:** `pn.state.as_cached` now requires `ttl` to be passed by keyword ([#9123](https://github.com/holoviz/panel/pull/9123))
+* **Behaviour change:** pandas is no longer a required dependency and moves to the `recommended` extra, as announced in the 1.9.0 release notes. `Tabulator`, the `DataFrame` widget, `Perspective`, `Vizzu` and `ChatMessage` work without it; the admin dashboard still requires pandas and raises a clear error without it ([#8841](https://github.com/holoviz/panel/pull/8841))
+* Add compatibility with Bokeh 3.10.2, which clamps slider values to their range; editable sliders now widen their range in Python, and changing `fixed_start` or `fixed_end` clamps the value into the new bounds ([#8927](https://github.com/holoviz/panel/pull/8927))
+* Stop passing the `HTTPServerRequest` arguments that Tornado 6.7 removed ([#9046](https://github.com/holoviz/panel/pull/9046))
+* Bump `dompurify` to 3.4.17 ([#8908](https://github.com/holoviz/panel/pull/8908))
+* Export the `Fullscreen` wrapper added in `panel-material-ui` 0.17 from `panel.ui` ([#9144](https://github.com/holoviz/panel/pull/9144))
+
+### ⚠️ Deprecations and Removals
+
+* `TerminalSubprocess.run` keyword arguments other than `shell`, `cwd`, `env` and `executable` (e.g. `timeout` or `check`) are now ignored with a deprecation warning and will be removed in Panel 2.0 ([#8940](https://github.com/holoviz/panel/pull/8940))
+
+### 📚 Documentation
+
+* Add a Version 1.11 section to the upgrade guide, including the CDN fallback for server resources, and document the `compress` option of `pn.serve`, `PANEL_ADMIN_ENDPOINT` and the admin dashboard's pandas requirement, PNG export with Playwright, when MathJax is loaded, and that pandas is no longer installed with Panel ([#9078](https://github.com/holoviz/panel/pull/9078), [#9091](https://github.com/holoviz/panel/pull/9091))
+* Cover the 1.11 changes in the reference gallery, including Polars and PyArrow data in the `DataFrame` widget, `Perspective` and `Vizzu`, `Tabulator` header filter placeholders, `Matplotlib.high_dpi` and automatic MathJax loading in `Markdown` ([#9079](https://github.com/holoviz/panel/pull/9079))
+* Add a how-to guide for serving a REST API next to an app with a `--plugins` module, and record what the deprecated REST providers still do ([#9041](https://github.com/holoviz/panel/pull/9041))
+* Add an "Other DataFrame libraries" section with a Polars example to the `Tabulator` reference ([#8841](https://github.com/holoviz/panel/pull/8841))
+* Point the "Using Panel with an AI assistant" guide at the `llms.txt` and Markdown URLs that resolve, and remove the leftover reference notebook for the LangChain `PanelCallbackHandler` removed in 1.10, mapping `StreamlitCallbackHandler` to `ChatStep` in the Streamlit chat migration guide instead ([#9080](https://github.com/holoviz/panel/pull/9080))
+* Document how to sync a list of `Parameterized` objects with the URL ([#8705](https://github.com/holoviz/panel/pull/8705))
+* Document setting a favicon on standalone exports ([#9005](https://github.com/holoviz/panel/pull/9005))
+* Add an introductory article and video to the Getting Started resources ([#8785](https://github.com/holoviz/panel/pull/8785))
+* Correct the `Tabulator` reference, which stated that hierarchical index levels default to the `sum` aggregator ([#9011](https://github.com/holoviz/panel/pull/9011))
+* Restore the Architecture and Styling sections in the Explanation navigation ([#8977](https://github.com/holoviz/panel/pull/8977))
+* Remove nonexistent parameters from the `on_msg` and `show_server` docstrings ([#8926](https://github.com/holoviz/panel/pull/8926))
+* Show which library version Panel loads in the reference pages of JavaScript-backed panes ([#9134](https://github.com/holoviz/panel/pull/9134))
+* Note that templates are trusted code that runs on the server and that values passed with `Template.add_variable` are not escaped ([#9148](https://github.com/holoviz/panel/pull/9148))
+
+## Version 1.10.2
+
+Panel 1.10.2 is a security release that backports the fixes for the nine issues fixed in 1.11.2. It also includes the hardening of credential handling, WSGI mounts, the bundler and `VTKJS` from 1.11.2. We recommend that all users upgrade. If you cannot update right away to 1.9.6, 1.10.2 or 1.11.2 it is advised to disable the Jupyter panel preview extension with `jupyter server extension disable panel.io.jupyter_server_extension`. Many thanks to Claude and Anthropic Research (ANT-2026-KNCF6HP1), Bin Luo (UESTC), @NotAFlightRisk and @gistrec for reporting these issues responsibly, and to our internal security audit for the rest.
+
+### 🔒 Security
+
+* Harden the Jupyter preview server extension (`panel.io.jupyter_server_extension`) against code injection and cross-site requests ([GHSA-4jp4-79rh-q63h](https://github.com/holoviz/panel/security/advisories/GHSA-4jp4-79rh-q63h))
+* Escape the `Str` pane's text before rendering it as HTML ([GHSA-fwj9-wv8q-h7x9](https://github.com/holoviz/panel/security/advisories/GHSA-fwj9-wv8q-h7x9))
+* Reject OAuth logins with an empty `state` parameter ([GHSA-3349-j265-r4mf](https://github.com/holoviz/panel/security/advisories/GHSA-3349-j265-r4mf))
+* Confine `FileSelector` to its `root_directory` ([GHSA-44cr-qc94-4g5q](https://github.com/holoviz/panel/security/advisories/GHSA-44cr-qc94-4g5q))
+* Stop `pn.state.location.sync` from loading server files named in the URL into DataFrame and Array parameters ([GHSA-f4hp-c7jm-p858](https://github.com/holoviz/panel/security/advisories/GHSA-f4hp-c7jm-p858))
+* Stop the `is_guest` cookie from replacing the logged-in identity ([GHSA-gfgq-cv3v-p4wc](https://github.com/holoviz/panel/security/advisories/GHSA-gfgq-cv3v-p4wc))
+* Bind OAuth tokens in `user_data` to the user they were issued for ([GHSA-8w8m-vpcr-jfr7](https://github.com/holoviz/panel/security/advisories/GHSA-8w8m-vpcr-jfr7))
+* Escape the error message shown when a function-served app fails ([GHSA-2qjx-pj4r-pgfg](https://github.com/holoviz/panel/security/advisories/GHSA-2qjx-pj4r-pgfg))
+* Require authentication for `/session_info`, bind sessions to the user that created them and stop client-built session tokens from setting a session's headers and cookies ([GHSA-4v47-xr5g-phqc](https://github.com/holoviz/panel/security/advisories/GHSA-4v47-xr5g-phqc))
+* Set `SameSite=Lax` and `HttpOnly` on the cookies Panel sets during authentication, and `Secure` over https, and only include cookies and credential-bearing headers in the `autoload.js` session token when the including page is same-origin or allowed by `--allow-websocket-origin` ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* Refuse to mount WSGI apps on a server with authentication enabled, since they bypass Panel's authentication ([#9194](https://github.com/holoviz/panel/pull/9194))
+* Stop the bundler from silently retrying failed downloads without TLS certificate verification ([#9176](https://github.com/holoviz/panel/pull/9176))
+* Only accept http(s) URLs and local paths in `VTKJS`, and check the `.vtkjs` extension on the URL path instead of the whole string ([#9175](https://github.com/holoviz/panel/pull/9175))
+* **Behaviour change:** A preview link opened from outside the Jupyter page, such as a link on another site, a bookmark or a typed URL, now shows a confirmation page before a kernel is started
+* **Behaviour change:** Preview paths must point to an existing file under the Jupyter server root; absolute paths and paths outside the root are rejected
+* **Behaviour change:** Only Python kernels can be selected with the `kernel` argument
+* **Behaviour change:** The WebSocket, static and component routes of the extension require Jupyter authentication
+* **Behaviour change:** Remove the unused single-notebook mode of the extension, configured with the `notebook_path` handler argument
+* **Behaviour change:** The `is_guest` cookie is now signed and only honoured on paths that allow guest access, and an unsigned one is ignored; check `pn.state.user == 'guest'` instead of reading the cookie
+* **Behaviour change:** Error messages in the server error page are rendered as plain text, `ChatFeed` and `ChatStep` show exceptions as plain-text alerts (a `ChatStep` error is added as its own pane instead of being appended to the last message), and `Alert` gains an `escape` option to render its text this way, without Markdown or math rendering
+* **Behaviour change:** `Markdown(disable_math=True)` now also stops math from being typeset in the browser
+* **Behaviour change:** `/session_info` keys sessions by a digest of the session id and, when authentication is configured, requires it and applies the `--admin-users` and `--admin-password` restrictions
+* **Behaviour change:** When authentication is configured, connecting to an existing session as a different user is rejected
+* **Behaviour change:** With unsigned session ids, a session created by the WebSocket takes its headers and cookies from the WebSocket request, so behind a load balancer without sticky sessions headers a proxy only adds to the page request are missing; use `--session-ids signed` with a shared `BOKEH_SECRET_KEY` to keep them
+* **Behaviour change:** An authenticated app embedded in an iframe on another site no longer receives its cookies, and a page not covered by `--allow-websocket-origin` gets an `autoload.js` token without the user's cookies and headers. `--allow-websocket-origin=*` no longer grants credentials; list the origins or use a pattern such as `*.example.com` ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* **Behaviour change:** `get_server` and `pn.serve` raise a `ValueError` when a WSGI app is mounted and authentication is configured ([#9194](https://github.com/holoviz/panel/pull/9194))
+* **Behaviour change:** `panel bundle` fails on certificate errors, for example behind a TLS-inspecting proxy, unless a CA bundle is configured with `REQUESTS_CA_BUNDLE` or `SSL_CERT_FILE` or `PANEL_BUNDLE_INSECURE=1` is set ([#9176](https://github.com/holoviz/panel/pull/9176))
+* **Behaviour change:** `VTKJS` rejects strings with a scheme other than http or https, and a local path to a missing file raises `FileNotFoundError` instead of being treated as a URL ([#9175](https://github.com/holoviz/panel/pull/9175))
+
+## Version 1.10.1
+
+Panel 1.10.1 is a security release that fixes two vulnerabilities in the Panel server, and we recommend that everyone running `panel serve` or the ASGI server upgrades. Many thanks to @fizzbeom and @morgan-coded for reporting these issues responsibly.
+
+### 🔒 Security
+
+* Stop importing the module named in `/components/` resource URLs, which let any client, including when authentication is enabled, make the server import installed modules and shut it down with a single request ([GHSA-wfhv-r23p-8x9w](https://github.com/holoviz/panel/security/advisories/GHSA-wfhv-r23p-8x9w))
+* Apply `authorize_callback` to `autoload.js` and websocket connections, which previously let a logged-in user open a session of an app they were denied access to ([GHSA-9cgh-cwhr-4rhg](https://github.com/holoviz/panel/security/advisories/GHSA-9cgh-cwhr-4rhg))
+
+## Version 1.10.0
+
+Panel 1.10.0 is a major step towards Panel 2.0. The headline is `panel.ui`, a single namespace that combines the Material UI components from `panel-material-ui` with the classic Panel components that have no Material equivalent, together with a `panel migrate` codemod that rewrites existing apps to use it. Panel now also ships its own native ASGI server, replacing `bokeh-fastapi` and `bokeh-django`, so `panel serve --server fastapi|asgi` works out of the box and OAuth behaves identically across transports.
+
+Components no longer have to be declared up front: a component that wraps a JavaScript library now loads its resources on demand the first time it renders, so forgetting `pn.extension('tabulator')` no longer results in a blank component. The server pages (index, login, logout and error pages) and the `/admin` dashboard have been restyled to match `panel-material-ui` and can be branded with the new `pn.config.page_config`, and the admin dashboard can now be secured independently of the apps it monitors.
+
+The release also contains significant performance improvements: rendering of `JSComponent` and `ReactComponent` (and therefore all of `panel-material-ui`) no longer scales quadratically with the number of components, streaming into `Markdown` and `HTML` panes has a roughly constant rendering cost per token so long responses stream at a steady rate, and `Tabulator` no longer pulls in the 500 KB bokeh-tables bundle. It also includes a long list of robustness fixes, including for `Tabulator` edits, busy state tracking, notebook resource loading under RequireJS, caching and periodic callbacks.
+
+This release requires Bokeh 3.10 and drops support for Python 3.10 and 3.11, while adding support for Python 3.15. It also deprecates the REST providers, `pn.state.publish` and `pn.widgets.DataFrame`, and removes the long-deprecated LangChain callback handler.
+
+Many thanks to the contributors to this release: @philippjfr, @hoxbro, @chiruu12, @MohammadHijjawi97, @ebarkhordar, @Kayvan-Zahiri, @ghostiee-11, @Azaya89, @rimsha152007-dotcom, @EltonChang1, @Bortlesboat, @ATL2001, @ZainnQureshii, @vignesh-chaturvedi, @IDavinciCode, @mvanhorn, @SatvikMishra08, @YashAnand69, @Cherith1222, @anshurajbisoyi98-ctrl, @Coderambling, @Jojoussef and @wolfgang-aura.
+
+### 🚀 Features
+
+* Add the `panel.ui` namespace, which exports every Material component from `panel-material-ui` and the classic components without a Material equivalent (e.g. `Tabulator`, `CodeEditor`, `Terminal`), both at the top level (`pn.ui.Button`) and through `widgets`, `layout`, `pane`, `chat`, `indicators`, `template` and `wrappers` submodules. The namespace is loaded lazily so `import panel` stays as light-weight as before, and using it selects the `MaterialUIDesign` for the current session unless a design was chosen explicitly ([#8752](https://github.com/holoviz/panel/pull/8752), [#8877](https://github.com/holoviz/panel/pull/8877))
+* Add Material implementations of `Modal`, `WidgetBox` and `Debugger` that retain the classic API ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Add `pn.ui.Param`, `pn.ui.HoloViews` and `pn.ui.panel`, which always generate Material UI widgets regardless of the active design, while `pn.Param` and `pn.pane.HoloViews` keep generating widgets for the active design ([#8883](https://github.com/holoviz/panel/pull/8883))
+* Add the `panel migrate` command (installed with the `panel[migrate]` extra), which rewrites classic imports to `pn.ui`, `name=` to `label=`, `button_type`/`button_style` to `color`/`variant`, `MenuButton(split=True)` to `SplitButton` and compatible templates to `pn.ui.Page`, and reports anything it cannot rewrite safely. `--check` and `--diff` preview the changes without writing them ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Add native ASGI server implementations for FastAPI and Django built on Bokeh 3.10's transport-neutral server layer, dropping the `bokeh-fastapi` and `bokeh-django` dependencies. `panel serve` gains a `--server` option accepting `tornado` (the default), `fastapi` and `asgi`, and wildcard routes, `pn.state.route_params`, static directories and OAuth work the same on every server ([#8722](https://github.com/holoviz/panel/pull/8722))
+* Load component resources on demand, so components such as `Tabulator`, `ECharts` or `Perspective` render without first being declared via `pn.extension(...)`, including when they are created in a callback after the page has loaded. Declaring an extension is now only a preloading and bundling hint ([#8745](https://github.com/holoviz/panel/pull/8745))
+* Support `template="page"` in `pn.extension` and `pn.config.template`, resolving to `pn.ui.Page`, with `.servable(target=...)` routing into its `main`, `sidebar`, `header` and `contextbar` areas ([#8808](https://github.com/holoviz/panel/pull/8808))
+* Add `pn.config.page_config` (also settable with `panel serve --page-config` and the `PANEL_PAGE_CONFIG` environment variable) to enable branding of the server index, login, logout and error pages with the same theme, logo, favicon and title options as `pn.ui.Page`. Pages also fall back to the class defaults of `Page`, so a brand module passed to `--setup` themes apps and server pages at once ([#8802](https://github.com/holoviz/panel/pull/8802))
+* Add access control for the admin dashboard with `--admin-password` (`PANEL_ADMIN_PASSWORD`), which secures only the admin endpoint behind a login page, and `--admin-users` (`PANEL_ADMIN_USERS`), which restricts it to specific users of `--basic-auth` or `--oauth-provider` ([#8805](https://github.com/holoviz/panel/pull/8805))
+* Render any DataFrame-like object supported by Narwhals (polars, pyarrow, modin, cuDF, ...) in the `DataFrame` pane ([#8744](https://github.com/holoviz/panel/pull/8744))
+* Add a Jupyter server extension resource endpoint so notebooks running a plain kernel can load Panel and component resources without access to a public CDN, falling back to the CDN with a visible warning if the endpoint is unreachable ([#8762](https://github.com/holoviz/panel/pull/8762))
+* Allow configuring the CDN that converted apps load Pyodide from with `pn.config.pyodide_cdn_root` and the `PANEL_PYODIDE_CDN_ROOT` environment variable, enabling `panel convert` apps in air-gapped environments ([#8784](https://github.com/holoviz/panel/pull/8784))
+* Add an `approximate` argument to `pn.cache`; setting `approximate=False` hashes all of a large DataFrame or array instead of a sample of 100,000 rows ([#8759](https://github.com/holoviz/panel/pull/8759))
+
+### ✨ Enhancements
+
+* Rebuild the `/admin` dashboard with `panel.ui` as a `Page` with sidebar navigation, lazily built pages, per-session log filters, literal case-insensitive text filtering, Clear filters and Download log buttons, and `page_config` theming ([#8805](https://github.com/holoviz/panel/pull/8805))
+* Add `Design.component_mapping` and `Design.widget_mapping` so designs can substitute the widgets Panel generates in `Param`, `interact` and `HoloViews` widgets ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Route the loading indicator through the `Design`, allowing designs to declare their own spinner, and add a `material` spinner whose overlay follows the theme so dark themes no longer flash white ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Add `config.set_if_unset()`, `panel.theme.resolve_design()` and string values for `config.design` (e.g. `config.design = 'material-ui'`) ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Select the `MaterialUIDesign` per session when an app uses `panel.ui`, so classic apps served from the same process keep their design, and resolve the design and theme of components without an explicit design when they render rather than when they are created ([#8877](https://github.com/holoviz/panel/pull/8877))
+* Expose the `generate_palette` and `linear_gradient` palette helpers in `panel.ui.theme` ([#8868](https://github.com/holoviz/panel/pull/8868))
+* Rename `size` to `icon_size` on `ToggleIcon` and `ButtonIcon` in `panel migrate`, flagging calls that size the icon through `width` or `height` for review ([#8854](https://github.com/holoviz/panel/pull/8854))
+* Theme classic components such as `Tabulator`, `CodeEditor`, `JSONEditor`, `Markdown`, `Terminal`, `Dial`, `Gauge` and `LinearGauge` from the MUI palette under the `MaterialUIDesign` ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Share and reference count a single model per root when the same component is rendered in several places, so every view keeps receiving updates and removing it from one parent no longer breaks the others ([#8830](https://github.com/holoviz/panel/pull/8830))
+* Serve session info from a built-in `/session_info` endpoint on every server implementation instead of via the `param` REST provider ([#8828](https://github.com/holoviz/panel/pull/8828))
+* Update `value_throttled` when a slider value is set from Python ([#8712](https://github.com/holoviz/panel/pull/8712))
+* Yield to the event loop when a periodic callback overruns its period ([#8755](https://github.com/holoviz/panel/pull/8755))
+* Keep the `count` and `timeout` budgets of a periodic callback across a period change ([#8757](https://github.com/holoviz/panel/pull/8757))
+* Converted Pyodide apps no longer install and patch `pyodide-http`, since current Pyodide supports `requests` and `urllib3` natively; the `--disable-http-patch` option was removed ([#8777](https://github.com/holoviz/panel/pull/8777))
+
+### ⚡ Performance
+
+* Speed up `ReactiveESM` and `ReactComponent` rendering, eliminating layout work that scaled with the square of the number of components and React subtree remounts on re-render; this benefits every `panel-material-ui` app ([#8795](https://github.com/holoviz/panel/pull/8795))
+* Make streaming into `Markdown` and `HTML` panes roughly constant in rendering cost per token by coalescing updates, re-rendering only the trailing Markdown block and sending HTML splices rather than re-sending the tail ([#8800](https://github.com/holoviz/panel/pull/8800))
+* Render `Tabulator` without the bokeh-tables bundle (507 KB minified), which is now only loaded when a `DataTable` or `DataCube` is rendered, in notebooks or when requested with `pn.extension('bokeh-tables')` ([#8837](https://github.com/holoviz/panel/pull/8837))
+* Lay out ESM children once per mount instead of once per child ([#8786](https://github.com/holoviz/panel/pull/8786))
+* Replace the `gl-matrix` dependency in the VTK axes with two small helpers ([#8835](https://github.com/holoviz/panel/pull/8835))
+
+### 🎨 UI Improvements
+
+* Restyle the server index, `panel convert` index, error, kernel error, login and logout pages to match `panel-material-ui`, so they share one stylesheet that follows the operating system's dark mode. Search on the index page now also matches paths and `?search=` is applied on load ([#8802](https://github.com/holoviz/panel/pull/8802))
+* Restyle the `DataFrame` pane following Material Design table conventions with theme-aware hover and divider colors ([#8744](https://github.com/holoviz/panel/pull/8744))
+* Improve `Dial` rendering and theming ([#8796](https://github.com/holoviz/panel/pull/8796))
+* Keep `Tabulator` hidden until it is built and styled to avoid a flash of unstyled content ([#8799](https://github.com/holoviz/panel/pull/8799))
+* Use a single loading indicator in converted apps ([#8827](https://github.com/holoviz/panel/pull/8827))
+
+### 🐛 Bug Fixes
+
+* Make `Tabulator` edits robust by sending the edited value and old value with the edit event, fixing `on_edit` callbacks that reported stale values and edits under remote pagination that could corrupt a sibling row ([#8731](https://github.com/holoviz/panel/pull/8731))
+* Ignore stale `Tabulator` data and server-side stream echoes ([#8797](https://github.com/holoviz/panel/pull/8797))
+* Prevent `Tabulator` page reset when clicking Last on a shrunk container ([#8738](https://github.com/holoviz/panel/pull/8738))
+* Fix the `Tabulator` keywords header filter raising an error when `header_filters=True` ([#8726](https://github.com/holoviz/panel/pull/8726))
+* Honor `matchAll` in `Tabulator` keywords header filters when pagination is not remote ([#8842](https://github.com/holoviz/panel/pull/8842))
+* Show the `Tabulator` loading spinner when the table has no columns ([#8807](https://github.com/holoviz/panel/pull/8807))
+* Re-measure `Tabulator` columns once web fonts have loaded, so headers are no longer truncated in apps with a custom font, and stop the `container_popup` spacer column from showing a sort arrow ([#8896](https://github.com/holoviz/panel/pull/8896))
+* Fix component libraries (Tabulator, ECharts, Vega, KaTeX, DeckGL, JSONEditor) failing to load in notebooks with RequireJS, i.e. classic Jupyter notebook and VS Code, including on networks that block the public CDNs, where the bundled copies of the libraries are now loaded instead ([#8762](https://github.com/holoviz/panel/pull/8762), [#8848](https://github.com/holoviz/panel/pull/8848))
+* Stop busy state from echoing between server and client and from leaking across threads, which left busy indicators such as the `Page` progress bar visible while the server was idle ([#8780](https://github.com/holoviz/panel/pull/8780))
+* Make busy state cleanup robust to state resets, missing event loops and failed submits ([#8838](https://github.com/holoviz/panel/pull/8838))
+* Fix several cache hashing collisions: reordered DataFrame rows, frames differing only in dtypes, same-named closures and scalars of different types (e.g. `0` and `False`) no longer share cache entries ([#8759](https://github.com/holoviz/panel/pull/8759))
+* Hash value-type arguments such as `UUID`, `Decimal`, `Fraction`, IP addresses, enums and dataclasses by value in `pn.cache` instead of by `id()`, which could return another call's result ([#8821](https://github.com/holoviz/panel/pull/8821), [#8843](https://github.com/holoviz/panel/pull/8843))
+* Cache functions that have no module file ([#8770](https://github.com/holoviz/panel/pull/8770))
+* Ensure stylesheet models are not reused across sessions ([#8740](https://github.com/holoviz/panel/pull/8740))
+* Scope reactive stylesheets to their document ([#8769](https://github.com/holoviz/panel/pull/8769))
+* Keep notebook stylesheets inline after updates ([#8787](https://github.com/holoviz/panel/pull/8787))
+* Stop shared ESM watchers when they are no longer used ([#8775](https://github.com/holoviz/panel/pull/8775))
+* Stop the reset of a `param.Event` on a `ReactiveESM` component from re-triggering watchers, which made functions bound to a `pn.ui.Button` run a second time with `False` ([#8890](https://github.com/holoviz/panel/pull/8890))
+* Freeze `ReactiveHTML` `_scripts` at class creation so instances no longer share and overwrite each other's scripts ([#8861](https://github.com/holoviz/panel/pull/8861))
+* Skip JS callbacks on properties the rendered model does not have ([#8825](https://github.com/holoviz/panel/pull/8825))
+* Ignore click events on disabled buttons ([#8823](https://github.com/holoviz/panel/pull/8823))
+* Notify `MenuButton` callbacks when the same item is selected repeatedly ([#8810](https://github.com/holoviz/panel/pull/8810))
+* Keep `TextInput` `value_input` in sync when `value` is set from Python, so pressing Enter no longer reverts the value ([#8782](https://github.com/holoviz/panel/pull/8782))
+* Fix `DatetimeSlider` when `start` and `end` fall on the same day ([#8743](https://github.com/holoviz/panel/pull/8743))
+* Allow setting `DateRangeSlider` and `DatetimeRangeSlider` `value` to `None` ([#8901](https://github.com/holoviz/panel/pull/8901))
+* Serialize string values of `LiteralInput` as JSON when `serializer='json'` ([#8894](https://github.com/holoviz/panel/pull/8894))
+* Restore rejected boundary values on repeated throttled `Param` slider changes ([#8851](https://github.com/holoviz/panel/pull/8851))
+* Fix nested Plotly arrays being lost when syncing across clients ([#8758](https://github.com/holoviz/panel/pull/8758))
+* Clean up `GridSpec` children when deleting cells ([#8736](https://github.com/holoviz/panel/pull/8736))
+* Parse negative integers in URL query parameters as integers ([#8790](https://github.com/holoviz/panel/pull/8790))
+* Keep URL query values as strings when syncing `String` parameters ([#8814](https://github.com/holoviz/panel/pull/8814))
+* Raise a `ValueError` when `pn.state.location.sync` is asked to sync a constant parameter such as `value_throttled`, instead of silently ignoring the URL value ([#8902](https://github.com/holoviz/panel/pull/8902))
+* Abbreviate `Parameterized` objects inside lists in reprs ([#8792](https://github.com/holoviz/panel/pull/8792))
+* Reject unparsable `schedule_task` periods instead of looping ([#8812](https://github.com/holoviz/panel/pull/8812))
+* Strip IPython line magics when serving notebooks ([#8781](https://github.com/holoviz/panel/pull/8781))
+* Use CDN resources in exported notebooks ([#8776](https://github.com/holoviz/panel/pull/8776))
+* Treat converted Pyodide apps as served ([#8833](https://github.com/holoviz/panel/pull/8833))
+* Deliver every message, including binary data, to Python in apps converted with `--to pyodide-worker` ([#8844](https://github.com/holoviz/panel/pull/8844))
+* Handle the Windows `ProactorEventLoop` ([#8815](https://github.com/holoviz/panel/pull/8815))
+* Ensure the server thread shuts down fully before exiting ([#8741](https://github.com/holoviz/panel/pull/8741))
+* Resolve the design from the document each model was rendered into when a parameter changes, so a component shown in sessions with different designs no longer receives another session's stylesheets ([#8879](https://github.com/holoviz/panel/pull/8879))
+* Only load resources from the Jupyter server extension endpoint when Panel's server extension launched the kernel, fixing 404s for Panel's JS and component resources in other notebook frontends such as nteract ([#8863](https://github.com/holoviz/panel/pull/8863))
+* Dispatch changes made inside `hold()` to subscribers of a sessionless Document, so embedders that sync the Document over their own transport receive updates to `ReactiveESM` components and layout children ([#8862](https://github.com/holoviz/panel/pull/8862))
+* Detect the format of raw image bytes from the file signature, so JPEG, GIF and WebP bytes passed to `pn.pane.Image` are no longer encoded as PNG with nonsensical dimensions, and fix the dimensions of lossy WebP images ([#8875](https://github.com/holoviz/panel/pull/8875))
+* Detect local media files with uppercase extensions, e.g. `pn.pane.Video('CLIP.MP4')` ([#8867](https://github.com/holoviz/panel/pull/8867))
+* Fix an off-by-one error in `Player` in notebooks ([#8860](https://github.com/holoviz/panel/pull/8860))
+* Fix the inverted `apple_icon` condition in the base template that emitted an empty `apple-touch-icon` link ([#8752](https://github.com/holoviz/panel/pull/8752))
+
+### ⚙️ Compatibility
+
+* Add compatibility with Bokeh 3.10, which is now the minimum supported version, and drop support for Python 3.10 and 3.11 ([#8716](https://github.com/holoviz/panel/pull/8716))
+* Add compatibility with the upcoming Bokeh 3.10.2 ([#8898](https://github.com/holoviz/panel/pull/8898))
+* Require `panel-material-ui` 0.16.6 or later ([#8899](https://github.com/holoviz/panel/pull/8899))
+* Add support for Python 3.15 ([#8767](https://github.com/holoviz/panel/pull/8767), [#8850](https://github.com/holoviz/panel/pull/8850))
+* Upgrade to the latest JupyterLite and Pyodide (v314.0.7) ([#8763](https://github.com/holoviz/panel/pull/8763))
+* Ignore the NumPy 2.5 `ndarray.shape` deprecation warning raised by VTK ([#8729](https://github.com/holoviz/panel/pull/8729))
+* Annotate subclasses in `_descendents` for mypy with Param 2.4 ([#8801](https://github.com/holoviz/panel/pull/8801))
+
+### ⚠️ Deprecations and Removals
+
+* `--rest-provider`, `--rest-endpoint`, `pn.state.publish` and the `panel.io.rest` module are deprecated and will be removed in Panel 2.0; use `--plugins` to add custom endpoints instead. `/rest/session_info` is kept as a deprecated alias of `/session_info`, and `--rest-provider` is not supported on the ASGI servers ([#8828](https://github.com/holoviz/panel/pull/8828))
+* `pn.widgets.DataFrame` is deprecated in favor of `Tabulator` and will be removed in Panel 2.0; `Param` now always maps `param.DataFrame` parameters to `Tabulator` ([#8752](https://github.com/holoviz/panel/pull/8752))
+* The LangChain callback handler, deprecated since 1.8.0, has been removed ([#8689](https://github.com/holoviz/panel/pull/8689))
+* The `bokeh-fastapi` and `bokeh-django` dependencies have been dropped; see the upgrade guide for migrating Django integrations ([#8722](https://github.com/holoviz/panel/pull/8722))
+* The `--disable-http-patch` option of `panel convert` has been removed ([#8777](https://github.com/holoviz/panel/pull/8777))
+* `PercentEditor` and `TimeEditor` on `Tabulator` now use Tabulator's native input editor, and in served apps a `DataFrame` widget or `hv.Table` that first appears after the page has loaded requires `pn.extension('bokeh-tables')` ([#8837](https://github.com/holoviz/panel/pull/8837))
+* Components without an explicit design now have `design=None` and use the configured design when they render, so a design configured after a component is created but before it is rendered applies to it ([#8877](https://github.com/holoviz/panel/pull/8877))
+* Calling `.servable()` with an unknown `target` on the `page` template now raises a `ValueError` instead of being silently dropped ([#8808](https://github.com/holoviz/panel/pull/8808))
+
+### 📚 Documentation
+
+* Add a new homepage and versioned documentation ([#8753](https://github.com/holoviz/panel/pull/8753))
+* Use `pn.ui` throughout the docs and gallery, generate the Component Gallery from the `panel-material-ui` reference notebooks and move the classic reference to `reference/classic/` ([#8752](https://github.com/holoviz/panel/pull/8752))
+* Move the narrative docs to `pn.ui.Page` and rewrite the getting started, core concepts and templates guides around it ([#8808](https://github.com/holoviz/panel/pull/8808))
+* Migrate the tutorials to `pn.ui` and fix broken examples ([#8891](https://github.com/holoviz/panel/pull/8891))
+* Add `pn.ui` how-to guides for theming, palettes, typography, dark mode, branding, icons and building Material UI components ([#8892](https://github.com/holoviz/panel/pull/8892))
+* Modernize the gallery examples and add new apps, including a Gaia million star atlas, a model serving monitor and a storm surge studio ([#8798](https://github.com/holoviz/panel/pull/8798))
+* Add a how-to guide for theming server pages with `page_config` ([#8802](https://github.com/holoviz/panel/pull/8802))
+* Document the admin dashboard pages, plugins and access control ([#8805](https://github.com/holoviz/panel/pull/8805))
+* Document the `--server` option and per-server differences for endpoints, wildcard routes and static files ([#8722](https://github.com/holoviz/panel/pull/8722))
+* Document approximate hashing of large inputs in the caching guide ([#8759](https://github.com/holoviz/panel/pull/8759))
+* Document the Markdown docs and `llms.txt` ([#8715](https://github.com/holoviz/panel/pull/8715), [#8730](https://github.com/holoviz/panel/pull/8730))
+* Add a note on configuring the Param mypy plugin ([#8734](https://github.com/holoviz/panel/pull/8734))
+* Surface the guide on using Panel with an AI assistant in the How-to section ([#8846](https://github.com/holoviz/panel/pull/8846))
+* Explain running UI tests with Firefox and WebKit in the developer guide ([#8809](https://github.com/holoviz/panel/pull/8809))
+* Note that cell editing takes precedence over row-click selection in the `Tabulator` reference ([#8817](https://github.com/holoviz/panel/pull/8817))
+* Bring the parameter lists of the pane and layout reference notebooks in line with the code and add examples for many undocumented features ([#8882](https://github.com/holoviz/panel/pull/8882))
+* Only show the Material version banner on classic reference pages ([#8845](https://github.com/holoviz/panel/pull/8845))
+* Fix links to the Tabler icons site ([#8765](https://github.com/holoviz/panel/pull/8765))
+* Fix dead Extensions links in the gallery and use `label=` in the README example ([#8855](https://github.com/holoviz/panel/pull/8855))
+* Fix broken relative links in how-to guides ([#8773](https://github.com/holoviz/panel/pull/8773))
+* Fix unresolved cross-page anchor links ([#8836](https://github.com/holoviz/panel/pull/8836))
+* Fix the broken Troubleshooting card icon ([#8865](https://github.com/holoviz/panel/pull/8865))
+
+## Version 1.9.6
+
+Panel 1.9.6 is a security release for Python 3.10 and 3.11 that backports the fixes for the nine issues fixed in 1.11.2 and 1.10.2. It also includes the credential-handling, WSGI, bundler and `VTKJS` hardening from 1.11.2 for the Tornado server. We recommend that all users upgrade, and that users who can move to 1.11.2. If you cannot update right away to 1.9.6, 1.10.2 or 1.11.2 it is advised to disable the Jupyter panel preview extension with `jupyter server extension disable panel.io.jupyter_server_extension`. Many thanks to Claude and Anthropic Research (ANT-2026-KNCF6HP1), Bin Luo (UESTC), @NotAFlightRisk and @gistrec for reporting these issues responsibly, and to our internal security audit for the rest.
+
+### 🔒 Security
+
+* Harden the Jupyter preview server extension (`panel.io.jupyter_server_extension`) against code injection and cross-site requests ([GHSA-4jp4-79rh-q63h](https://github.com/holoviz/panel/security/advisories/GHSA-4jp4-79rh-q63h))
+* Escape the `Str` pane's text before rendering it as HTML ([GHSA-fwj9-wv8q-h7x9](https://github.com/holoviz/panel/security/advisories/GHSA-fwj9-wv8q-h7x9))
+* Reject OAuth logins with an empty `state` parameter ([GHSA-3349-j265-r4mf](https://github.com/holoviz/panel/security/advisories/GHSA-3349-j265-r4mf))
+* Confine `FileSelector` to its `root_directory` ([GHSA-44cr-qc94-4g5q](https://github.com/holoviz/panel/security/advisories/GHSA-44cr-qc94-4g5q))
+* Stop `pn.state.location.sync` from loading server files named in the URL into DataFrame and Array parameters ([GHSA-f4hp-c7jm-p858](https://github.com/holoviz/panel/security/advisories/GHSA-f4hp-c7jm-p858))
+* Stop the `is_guest` cookie from replacing the logged-in identity ([GHSA-gfgq-cv3v-p4wc](https://github.com/holoviz/panel/security/advisories/GHSA-gfgq-cv3v-p4wc))
+* Bind OAuth tokens in `user_data` to the user they were issued for ([GHSA-8w8m-vpcr-jfr7](https://github.com/holoviz/panel/security/advisories/GHSA-8w8m-vpcr-jfr7))
+* Escape the error message shown when a function-served app fails, using a new `escape` option on the `Alert` pane ([GHSA-2qjx-pj4r-pgfg](https://github.com/holoviz/panel/security/advisories/GHSA-2qjx-pj4r-pgfg))
+* Require authentication for `/rest/session_info`, bind sessions to the user that created them and stop client-built session tokens from setting a session's headers and cookies ([GHSA-4v47-xr5g-phqc](https://github.com/holoviz/panel/security/advisories/GHSA-4v47-xr5g-phqc)). On 1.9.6, `/rest/session_info` requires a login but not admin rights, and the FastAPI server's session info endpoint is not authenticated; both only return session digests. Session binding and the session token checks only apply to `panel serve` and `pn.serve`, not to the FastAPI server. Upgrade to 1.10.2 or 1.11.2 for the full fix.
+* Set `SameSite=Lax` and `HttpOnly` on the cookies Panel sets during authentication, and `Secure` over https, and only include cookies and credential-bearing headers in the `autoload.js` session token, and in sessions created from client-built tokens, when the including page is same-origin or allowed by `--allow-websocket-origin`. On 1.9.6 this applies to `panel serve` and `pn.serve`, not to the FastAPI server ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* Refuse to mount WSGI apps on a server with authentication enabled, since they bypass Panel's authentication ([#9194](https://github.com/holoviz/panel/pull/9194))
+* Stop the bundler from silently retrying failed downloads without TLS certificate verification ([#9176](https://github.com/holoviz/panel/pull/9176))
+* Only accept http(s) URLs and local paths in `VTKJS`, and check the `.vtkjs` extension on the URL path instead of the whole string ([#9175](https://github.com/holoviz/panel/pull/9175))
+* **Behaviour change:** A preview link opened from outside the Jupyter page, such as a link on another site, a bookmark or a typed URL, now shows a confirmation page before a kernel is started
+* **Behaviour change:** Preview paths must point to an existing file under the Jupyter server root; absolute paths and paths outside the root are rejected
+* **Behaviour change:** Only Python kernels can be selected with the `kernel` argument
+* **Behaviour change:** The WebSocket, static and component routes of the extension require Jupyter authentication
+* **Behaviour change:** Remove the unused single-notebook mode of the extension, configured with the `notebook_path` handler argument
+* **Behaviour change:** `/rest/session_info` and the FastAPI `/session_info` endpoint key sessions by a digest of the session id instead of the id itself
+* **Behaviour change:** The `is_guest` cookie is now signed and only honoured on paths that allow guest access, and an unsigned one is ignored; check `pn.state.user == 'guest'` instead of reading the cookie
+* **Behaviour change:** Exceptions shown by `ChatFeed` and `ChatStep` are rendered as plain-text alerts, and a `ChatStep` error is added as its own pane instead of being appended to the last message
+* **Behaviour change:** `Markdown(disable_math=True)` now also stops math from being typeset in the browser
+* **Behaviour change:** With unsigned session ids, a session created by the WebSocket takes its headers and cookies from the WebSocket request, so behind a load balancer without sticky sessions headers a proxy only adds to the page request are missing; use `--session-ids signed` with a shared `BOKEH_SECRET_KEY` to keep them
+* **Behaviour change:** An authenticated app embedded in an iframe on another site no longer receives its cookies, and a page not covered by `--allow-websocket-origin` gets an `autoload.js` token without the user's cookies and headers. `--allow-websocket-origin=*` no longer grants credentials; list the origins or use a pattern such as `*.example.com` ([#9195](https://github.com/holoviz/panel/pull/9195), [#9197](https://github.com/holoviz/panel/pull/9197))
+* **Behaviour change:** `get_server` and `pn.serve` raise a `ValueError` when a WSGI app is mounted and authentication is configured ([#9194](https://github.com/holoviz/panel/pull/9194))
+* **Behaviour change:** `panel bundle` fails on certificate errors, for example behind a TLS-inspecting proxy, unless a CA bundle is configured with `REQUESTS_CA_BUNDLE` or `SSL_CERT_FILE` or `PANEL_BUNDLE_INSECURE=1` is set ([#9176](https://github.com/holoviz/panel/pull/9176))
+* **Behaviour change:** `VTKJS` rejects strings with a scheme other than http or https, and a local path to a missing file raises `FileNotFoundError` instead of being treated as a URL ([#9175](https://github.com/holoviz/panel/pull/9175))
+
+## Version 1.9.5
+
+Panel 1.9.5 is a security release that fixes two vulnerabilities in the Panel server, and we recommend that everyone running `panel serve` or the ASGI server upgrades. Many thanks to @fizzbeom and @morgan-coded for reporting these issues responsibly.
+
+### 🔒 Security
+
+* Stop importing the module named in `/components/` resource URLs, which let any client, including when authentication is enabled, make the server import installed modules and shut it down with a single request ([GHSA-wfhv-r23p-8x9w](https://github.com/holoviz/panel/security/advisories/GHSA-wfhv-r23p-8x9w))
+* Apply `authorize_callback` to `autoload.js` and websocket connections, which previously let a logged-in user open a session of an app they were denied access to ([GHSA-9cgh-cwhr-4rhg](https://github.com/holoviz/panel/security/advisories/GHSA-9cgh-cwhr-4rhg))
+
 ## Version 1.9.4
 
 Panel 1.9.4 is a patch release focused on rendering robustness for ESM/React components, several `Tabulator` and `Pipeline` fixes, OAuth hardening, and stylesheet/loading reliability improvements. It also adds support for movable `Tabulator` columns. Many thanks to @TheoMathurin, @rimsha152007-dotcom, @ebarkhordar, @SimonHeybrock, @ahuang11, @Kkkakania, @EltonChang1, @hoxbro, @MarcSkovMadsen, @Coderambling, @SuMayaBee, @youdie006, @kyo5uke, @ghostiee-11 and @philippjfr for contributing to this release.

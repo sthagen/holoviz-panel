@@ -1,4 +1,5 @@
 import sys
+import threading
 import time
 import uuid
 
@@ -7,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import param
 import pytest
 
-from panel.io.state import set_curdoc, state
+from panel.io.callbacks import PeriodicCallback
+from panel.io.state import _state, set_curdoc, state
 from panel.widgets import TextInput
 
 
@@ -29,6 +31,68 @@ def test_as_cached_key_and_kwarg():
     assert state.as_cached('test', test_fn, a=2) == 2
     assert state.as_cached('test', test_fn, a=1) == 1
     assert state.as_cached('test', test_fn, a=2) == 2
+
+def test_as_cached_positional_args():
+    calls = []
+
+    def load(path):
+        calls.append(path)
+        return path
+
+    assert state.as_cached('data', load, 'my_file.csv') == 'my_file.csv'
+    assert state.as_cached('data', load, 'my_file.csv') == 'my_file.csv'
+    assert state.as_cached('data', load, 'other.csv') == 'other.csv'
+    assert calls == ['my_file.csv', 'other.csv']
+
+def test_as_cached_positional_args_and_ttl():
+    calls = []
+
+    def fn(val):
+        calls.append(val)
+        return val, len(calls)
+
+    assert state.as_cached('data', fn, 'a', ttl=0.1) == ('a', 1)
+    assert state.as_cached('data', fn, 'a', ttl=0.1) == ('a', 1)
+    time.sleep(0.11)
+    assert state.as_cached('data', fn, 'a', ttl=0.1) == ('a', 2)
+    assert calls == ['a', 'a']
+
+def test_as_cached_mixed_positional_and_keyword_args():
+    calls = []
+
+    def fn(a, b=0):
+        calls.append((a, b))
+        return a, b, len(calls)
+
+    assert state.as_cached('data', fn, 'a', b=1) == ('a', 1, 1)
+    assert state.as_cached('data', fn, 'a', b=1) == ('a', 1, 1)
+    assert state.as_cached('data', fn, 'a', b=2) == ('a', 2, 2)
+    assert state.as_cached('data', fn, 'a', b=1) == ('a', 1, 1)
+    assert state.as_cached('data', fn, a='a', b=1) == ('a', 1, 3)
+    assert state.as_cached('data', fn, ('a', 1)) == (('a', 1), 0, 4)
+    assert state.as_cached('data', fn, a=1) == (1, 0, 5)
+    assert len(state.cache) == 5
+
+def test_as_cached_positional_args_errors():
+    calls = []
+
+    def fn_list(items):
+        calls.append(items)
+        return items
+
+    with pytest.raises(TypeError):
+        state.as_cached('data', fn_list, [1, 2])
+    assert calls == []
+    assert state.cache == {}
+
+    def fn_no_args():
+        calls.append('called')
+        return 'ok'
+
+    with pytest.raises(TypeError):
+        state.as_cached('data', fn_no_args, 1)
+    assert calls == []
+    assert state.cache == {}
 
 def test_as_cached_thread_locks():
     def test_fn(i=[0]):
@@ -76,7 +140,98 @@ def test_busy_events_from_concurrent_threads_are_not_lost():
     finally:
         sys.setswitchinterval(switch_interval)
 
-    assert state._busy_counter == []
+    assert state._busy_counter == {}
+    assert state.busy is False
+
+
+def test_busy_cleanup_not_scheduled_without_running_loop():
+    state._add_busy_event('no-loop')
+    state._remove_busy_event('no-loop')
+
+    assert _state._busy_cleanup_scheduled is None
+
+
+async def test_busy_cleanup_scheduled_with_running_loop():
+    state._add_busy_event('loop')
+    state._remove_busy_event('loop')
+
+    cleanup = _state._busy_cleanup_scheduled
+    assert cleanup is not None
+    assert cleanup._cb is not None
+
+
+async def test_reset_stops_busy_cleanup_and_allows_rescheduling():
+    state._add_busy_event('before-reset')
+    cleanup = _state._busy_cleanup_scheduled
+
+    state.reset()
+
+    assert not cleanup.running
+    assert cleanup._cb is None
+    assert _state._busy_cleanup_scheduled is None
+
+    state._add_busy_event('after-reset')
+    state._remove_busy_event('after-reset')
+
+    assert _state._busy_cleanup_scheduled not in (None, cleanup)
+
+
+def test_reset_clears_session_info():
+    state.session_info['total'] = 3
+    state.session_info['live'] = 1
+    state.session_info['sessions']['abc'] = {}
+
+    state.reset()
+
+    assert state.session_info == {'total': 0, 'live': 0, 'sessions': {}}
+
+
+def test_session_info_watchers_see_old_and_new(document):
+    class SessionContext:
+        id = 'abc'
+        _document = document
+
+    document._session_context = lambda: SessionContext()
+    state.session_info['sessions']['abc'] = {
+        'launched': 0.0, 'started': None, 'rendered': None, 'ended': None,
+        'user_agent': None,
+    }
+    events = []
+    watcher = state.param.watch(events.append, 'session_info')
+    try:
+        with set_curdoc(document):
+            state._init_session(None)
+        state._destroy_session(SessionContext())
+    finally:
+        state.param.unwatch(watcher)
+
+    rendered, ended = events
+    assert rendered.old is not rendered.new
+    assert rendered.old['live'] == 0
+    assert rendered.new['live'] == 1
+    assert rendered.old['sessions']['abc']['rendered'] is None
+    assert rendered.new['sessions']['abc']['rendered'] is not None
+    assert ended.old['live'] == 1
+    assert ended.new['live'] == 0
+    assert ended.old['sessions']['abc']['ended'] is None
+    assert ended.new['sessions']['abc']['ended'] is not None
+
+
+async def test_periodic_callback_failed_thread_submit_does_not_leak_busy_event():
+    class _ShutdownPool:
+        def submit(self, *args, **kwargs):
+            raise RuntimeError('cannot schedule new futures after shutdown')
+
+    cb = PeriodicCallback(callback=lambda: None, period=1000)
+    thread_pool = state._thread_pool
+    state._thread_pool = _ShutdownPool()
+    try:
+        with pytest.raises(RuntimeError):
+            await cb._periodic_callback()
+    finally:
+        state._thread_pool = thread_pool
+
+    assert state._busy_counter == {}
     assert state.busy is False
 
 
@@ -109,3 +264,68 @@ def test_served_in_converted_pyodide_app(document, monkeypatch):
     document._session_context = lambda: MockSessionContext(document=document)
     with set_curdoc(document):
         assert state.served
+
+
+class _SlowSession(dict):
+    """Widens the window between reading and assigning session_info."""
+
+    def __getitem__(self, key):
+        time.sleep(0.05)
+        return super().__getitem__(key)
+
+
+def _run_concurrently(fn, args):
+    barrier = threading.Barrier(len(args))
+
+    def run(arg):
+        barrier.wait()
+        fn(arg)
+
+    with ThreadPoolExecutor(max_workers=len(args)) as executor:
+        for future in [executor.submit(run, arg) for arg in args]:
+            future.result()
+
+
+def test_session_info_concurrent_session_creation_is_not_lost():
+    from panel.config import config
+    from panel.io.server import _initialize_session_info
+
+    class SessionContext:
+        def __init__(self, id):
+            self.id = id
+
+        @property
+        def request(self):
+            time.sleep(0.05)
+
+    contexts = [SessionContext(f'session-{i}') for i in range(8)]
+
+    with config.set(session_history=-1):
+        _run_concurrently(_initialize_session_info, contexts)
+
+    assert state.session_info['total'] == len(contexts)
+    assert set(state.session_info['sessions']) == {ctx.id for ctx in contexts}
+
+
+def test_session_info_concurrent_session_destruction_is_not_lost():
+    class SessionContext:
+        _document = None
+
+        def __init__(self, id):
+            self.id = id
+
+    contexts = [SessionContext(f'session-{i}') for i in range(8)]
+    state.session_info = {
+        'total': len(contexts),
+        'live': len(contexts),
+        'sessions': {
+            ctx.id: _SlowSession(
+                launched=0.0, started=None, rendered=1.0, ended=None, user_agent=None
+            ) for ctx in contexts
+        },
+    }
+
+    _run_concurrently(state._destroy_session, contexts)
+
+    assert state.session_info['live'] == 0
+    assert all(s['ended'] is not None for s in state.session_info['sessions'].values())
